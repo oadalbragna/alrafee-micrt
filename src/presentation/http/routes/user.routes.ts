@@ -17,6 +17,7 @@ import { AuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
 import { authMiddleware } from '../middlewares/authMiddleware.js';
 import { requireRole } from '../middlewares/roleMiddleware.js';
 import { ForbiddenException } from '../../../domain/exceptions/ForbiddenException.js';
+import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export const userRoutes: FastifyPluginAsync = async (
   fastify: FastifyInstance
@@ -104,7 +105,7 @@ export const userRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'فشل إضافة الموظف الجديد',
+        errorMessage: prismaErrorHandler(err, 'فشل إضافة الموظف الجديد'),
       });
     }
   });
@@ -139,7 +140,7 @@ export const userRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'فشل جلب قائمة الموظفين',
+        errorMessage: prismaErrorHandler(err, 'فشل جلب قائمة الموظفين'),
       });
     }
   });
@@ -203,7 +204,7 @@ export const userRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'فشل تعطيل حساب الموظف',
+        errorMessage: prismaErrorHandler(err, 'فشل تعطيل حساب الموظف'),
       });
     }
   });

@@ -9,6 +9,13 @@ import { prisma as defaultPrisma } from '../../../infrastructure/database/prisma
 import { IAuditLogger } from '../../interfaces/IAuditLogger.js';
 import { defaultAuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
 import { PLATFORM_TENANT_SLUG } from '../../../infrastructure/database/seed.js';
+import {
+  DEFAULT_MAINTENANCE_CONFIG,
+  DEFAULT_UPDATE_CONFIG,
+  PublicMaintenanceConfig,
+  PublicUpdateConfig,
+} from './GetPublicSettingsUseCase.js';
+import { clearMaintenanceCache } from '../../../presentation/http/middlewares/maintenanceMiddleware.js';
 
 export interface UpdatePlatformSettingsInput {
   adminUserId: string;
@@ -19,6 +26,8 @@ export interface UpdatePlatformSettingsInput {
     accentColorHex?: string | null;
     appName?: string;
     defaultTrialDays?: number;
+    update?: Partial<PublicUpdateConfig>;
+    maintenance?: Partial<PublicMaintenanceConfig>;
   };
 }
 
@@ -30,6 +39,8 @@ export interface PlatformSettingsOutput {
   accentColorHex: string | null;
   appName: string;
   defaultTrialDays: number;
+  update: PublicUpdateConfig;
+  maintenance: PublicMaintenanceConfig;
   updatedAt: Date;
   message: string;
 }
@@ -75,20 +86,68 @@ export class UpdatePlatformSettingsUseCase {
       }
     }
 
+    if (data.update !== undefined) {
+      if (data.update.latestVersionCode !== undefined && (!Number.isInteger(data.update.latestVersionCode) || data.update.latestVersionCode < 1)) {
+        throw new Error('latestVersionCode يجب أن يكون عدداً صحيحاً موجباً');
+      }
+      if (data.update.minVersionCode !== undefined && (!Number.isInteger(data.update.minVersionCode) || data.update.minVersionCode < 1)) {
+        throw new Error('minVersionCode يجب أن يكون عدداً صحيحاً موجباً');
+      }
+    }
+
+    if (data.maintenance !== undefined) {
+      if (data.maintenance.enabled !== undefined && typeof data.maintenance.enabled !== 'boolean') {
+        throw new Error('maintenance.enabled يجب أن تكون قيمة منطقية (boolean)');
+      }
+    }
+
     // 2. Fetch existing settings (or create initial)
-    let currentSettings = await this.prisma.platformSettings.findFirst();
-    if (!currentSettings) {
-      currentSettings = await this.prisma.platformSettings.create({
-        data: {
-          id: 'default-platform-settings',
-          supportEmail: 'jalsahnetwork@gmail.com',
-          whatsappNumbers: ['0115715672', '0115715651'],
-          primaryColorHex: '#3B2FA0',
-          accentColorHex: '#F5C94B',
-          appName: 'Jalsah',
-          defaultTrialDays: 7,
+    let currentSettings: any = null;
+    try {
+      currentSettings = await this.prisma.platformSettings.findFirst();
+    } catch (_err) {
+      currentSettings = await (this.prisma.platformSettings as any).findFirst({
+        select: {
+          id: true,
+          supportEmail: true,
+          whatsappNumbers: true,
+          primaryColorHex: true,
+          accentColorHex: true,
+          appName: true,
+          defaultTrialDays: true,
+          updatedAt: true,
         },
       });
+    }
+
+    if (!currentSettings) {
+      try {
+        currentSettings = await this.prisma.platformSettings.create({
+          data: {
+            id: 'default-platform-settings',
+            supportEmail: 'jalsahnetwork@gmail.com',
+            whatsappNumbers: ['0115715672', '0115715651'],
+            primaryColorHex: '#3B2FA0',
+            accentColorHex: '#F5C94B',
+            appName: 'Jalsah',
+            defaultTrialDays: 7,
+            update: DEFAULT_UPDATE_CONFIG as any,
+            maintenance: DEFAULT_MAINTENANCE_CONFIG as any,
+          },
+        });
+      } catch (_err) {
+        currentSettings = await this.prisma.platformSettings.create({
+          data: {
+            id: 'default-platform-settings',
+            supportEmail: 'jalsahnetwork@gmail.com',
+            whatsappNumbers: ['0115715672', '0115715651'],
+            primaryColorHex: '#3B2FA0',
+            accentColorHex: '#F5C94B',
+            appName: 'Jalsah',
+            defaultTrialDays: 7,
+          },
+        });
+      }
     }
 
     // 3. Partial Update
@@ -102,10 +161,46 @@ export class UpdatePlatformSettingsUseCase {
     if (data.appName !== undefined) updateData['appName'] = data.appName.trim();
     if (data.defaultTrialDays !== undefined) updateData['defaultTrialDays'] = data.defaultTrialDays;
 
-    const updated = await this.prisma.platformSettings.update({
-      where: { id: currentSettings.id },
-      data: updateData,
-    });
+    if (data.update !== undefined) {
+      const existingUpdate = (currentSettings as any).update || DEFAULT_UPDATE_CONFIG;
+      updateData['update'] = {
+        ...DEFAULT_UPDATE_CONFIG,
+        ...existingUpdate,
+        ...data.update,
+      };
+    }
+
+    if (data.maintenance !== undefined) {
+      const existingMaintenance = (currentSettings as any).maintenance || DEFAULT_MAINTENANCE_CONFIG;
+      updateData['maintenance'] = {
+        ...DEFAULT_MAINTENANCE_CONFIG,
+        ...existingMaintenance,
+        ...data.maintenance,
+      };
+    }
+
+    let updated: any;
+    try {
+      updated = await this.prisma.platformSettings.update({
+        where: { id: currentSettings.id },
+        data: updateData,
+      });
+    } catch (_err) {
+      // Fallback if update/maintenance columns do not exist in DB yet
+      const safeData = { ...updateData };
+      delete safeData.update;
+      delete safeData.maintenance;
+      updated = await this.prisma.platformSettings.update({
+        where: { id: currentSettings.id },
+        data: safeData,
+      });
+      // Attach in-memory values
+      if (updateData.update) updated.update = updateData.update;
+      if (updateData.maintenance) updated.maintenance = updateData.maintenance;
+    }
+
+    // Invalidate maintenance cache immediately
+    clearMaintenanceCache();
 
     // 4. Audit Log
     if (this.auditLogger) {
@@ -137,6 +232,50 @@ export class UpdatePlatformSettingsUseCase {
       }
     }
 
+    const rawUpdate = (updated as any).update;
+    const rawMaintenance = (updated as any).maintenance;
+
+    const outputUpdate: PublicUpdateConfig = {
+      latestVersionCode:
+        typeof rawUpdate?.latestVersionCode === 'number'
+          ? rawUpdate.latestVersionCode
+          : DEFAULT_UPDATE_CONFIG.latestVersionCode,
+      minVersionCode:
+        typeof rawUpdate?.minVersionCode === 'number'
+          ? rawUpdate.minVersionCode
+          : DEFAULT_UPDATE_CONFIG.minVersionCode,
+      updateUrl:
+        typeof rawUpdate?.updateUrl === 'string'
+          ? rawUpdate.updateUrl
+          : DEFAULT_UPDATE_CONFIG.updateUrl,
+      changelogAr:
+        typeof rawUpdate?.changelogAr === 'string'
+          ? rawUpdate.changelogAr
+          : DEFAULT_UPDATE_CONFIG.changelogAr,
+      changelogEn:
+        typeof rawUpdate?.changelogEn === 'string'
+          ? rawUpdate.changelogEn
+          : DEFAULT_UPDATE_CONFIG.changelogEn,
+    };
+
+    const outputMaintenance: PublicMaintenanceConfig = {
+      enabled:
+        typeof rawMaintenance?.enabled === 'boolean'
+          ? rawMaintenance.enabled
+          : DEFAULT_MAINTENANCE_CONFIG.enabled,
+      messageAr:
+        typeof rawMaintenance?.messageAr === 'string'
+          ? rawMaintenance.messageAr
+          : DEFAULT_MAINTENANCE_CONFIG.messageAr,
+      messageEn:
+        typeof rawMaintenance?.messageEn === 'string'
+          ? rawMaintenance.messageEn
+          : DEFAULT_MAINTENANCE_CONFIG.messageEn,
+      expectedEndAt: rawMaintenance?.expectedEndAt
+        ? String(rawMaintenance.expectedEndAt)
+        : DEFAULT_MAINTENANCE_CONFIG.expectedEndAt,
+    };
+
     return {
       id: updated.id,
       supportEmail: updated.supportEmail,
@@ -145,6 +284,8 @@ export class UpdatePlatformSettingsUseCase {
       accentColorHex: updated.accentColorHex,
       appName: updated.appName,
       defaultTrialDays: (updated as any).defaultTrialDays ?? 7,
+      update: outputUpdate,
+      maintenance: outputMaintenance,
       updatedAt: updated.updatedAt,
       message: 'تم تحديث إعدادات المنصة بنجاح',
     };

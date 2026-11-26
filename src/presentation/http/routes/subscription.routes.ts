@@ -18,6 +18,7 @@ import {
   LicenseCodeAlreadyUsedException,
   LicenseCodeRevokedException,
 } from '../../../domain/exceptions/LicenseExceptions.js';
+import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export const subscriptionRoutes: FastifyPluginAsync = async (
   fastify: FastifyInstance
@@ -474,7 +475,7 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to fetch subscription status',
+        errorMessage: prismaErrorHandler(err, 'Failed to fetch subscription status'),
       });
     }
   });
@@ -541,7 +542,7 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
         return reply.status(500).send({
           success: false,
           errorCode: 'INTERNAL_ERROR',
-          errorMessage: err.message || 'فشل تفعيل كود الترخيص',
+          errorMessage: prismaErrorHandler(err, 'فشل تفعيل كود الترخيص'),
         });
       }
     }

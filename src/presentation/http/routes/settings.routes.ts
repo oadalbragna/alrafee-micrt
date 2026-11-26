@@ -6,6 +6,7 @@
 
 import { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { GetPublicSettingsUseCase } from '../../../application/use-cases/settings/GetPublicSettingsUseCase.js';
+import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export const settingsRoutes: FastifyPluginAsync = async (
   fastify: FastifyInstance
@@ -23,7 +24,7 @@ export const settingsRoutes: FastifyPluginAsync = async (
     } catch (err: any) {
       return reply.status(500).send({
         success: false,
-        message: err.message || 'فشل جلب إعدادات المنصة',
+        message: prismaErrorHandler(err, 'فشل جلب إعدادات المنصة'),
       });
     }
   });

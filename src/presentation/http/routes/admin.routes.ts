@@ -41,6 +41,7 @@ import { CreateSuperAdminUseCase } from '../../../application/use-cases/admin/Cr
 import { UpdatePlatformSettingsUseCase } from '../../../application/use-cases/settings/UpdatePlatformSettingsUseCase.js';
 import { SendNotificationUseCase } from '../../../application/use-cases/notifications/SendNotificationUseCase.js';
 import { ConflictException } from '../../../domain/exceptions/ConflictException.js';
+import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export const adminRoutes: FastifyPluginAsync = async (
   fastify: FastifyInstance
@@ -84,7 +85,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'فشل جلب قائمة الشركات والشبكات',
+        errorMessage: prismaErrorHandler(err, 'فشل جلب قائمة الشركات والشبكات'),
       });
     }
   });
@@ -111,7 +112,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل الموافقة على طلب التسجيل',
+        errorMessage: prismaErrorHandler(err, 'فشل الموافقة على طلب التسجيل'),
       });
     }
   });
@@ -138,7 +139,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل رفض طلب التسجيل',
+        errorMessage: prismaErrorHandler(err, 'فشل رفض طلب التسجيل'),
       });
     }
   });
@@ -165,7 +166,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل إيقاف حساب الشبكة',
+        errorMessage: prismaErrorHandler(err, 'فشل إيقاف حساب الشبكة'),
       });
     }
   });
@@ -192,7 +193,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل إعادة تفعيل حساب الشبكة',
+        errorMessage: prismaErrorHandler(err, 'فشل إعادة تفعيل حساب الشبكة'),
       });
     }
   });
@@ -219,7 +220,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل حذف الحساب',
+        errorMessage: prismaErrorHandler(err, 'فشل حذف الحساب'),
       });
     }
   });
@@ -239,7 +240,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'فشل جلب قائمة الحسابات المؤرشفة',
+        errorMessage: prismaErrorHandler(err, 'فشل جلب قائمة الحسابات المؤرشفة'),
       });
     }
   });
@@ -267,7 +268,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل استرجاع الحساب من الأرشيف',
+        errorMessage: prismaErrorHandler(err, 'فشل استرجاع الحساب من الأرشيف'),
       });
     }
   });
@@ -306,7 +307,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل الحذف النهائي للحساب',
+        errorMessage: prismaErrorHandler(err, 'فشل الحذف النهائي للحساب'),
       });
     }
   });
@@ -346,7 +347,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل تفعيل الترخيص المباشر',
+        errorMessage: prismaErrorHandler(err, 'فشل تفعيل الترخيص المباشر'),
       });
     }
   });
@@ -368,7 +369,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل جلب مستخدمي الشبكة',
+        errorMessage: prismaErrorHandler(err, 'فشل جلب مستخدمي الشبكة'),
       });
     }
   });
@@ -406,7 +407,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل تحديث دور المستخدم',
+        errorMessage: prismaErrorHandler(err, 'فشل تحديث دور المستخدم'),
       });
     }
   });
@@ -426,7 +427,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'فشل جلب قائمة أكواد الترخيص',
+        errorMessage: prismaErrorHandler(err, 'فشل جلب قائمة أكواد الترخيص'),
       });
     }
   });
@@ -464,7 +465,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'فشل توليد كود الترخيص',
+        errorMessage: prismaErrorHandler(err, 'فشل توليد كود الترخيص'),
       });
     }
   });
@@ -510,7 +511,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل إنشاء مدير المنصة',
+        errorMessage: prismaErrorHandler(err, 'فشل إنشاء مدير المنصة'),
       });
     }
   });
@@ -534,7 +535,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'UPDATE_SETTINGS_FAILED',
-        errorMessage: err.message || 'فشل تحديث إعدادات المنصة',
+        errorMessage: prismaErrorHandler(err, 'فشل تحديث إعدادات المنصة'),
       });
     }
   });
@@ -560,7 +561,7 @@ export const adminRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'SEND_NOTIFICATION_FAILED',
-        errorMessage: err.message || 'فشل إرسال الإشعار',
+        errorMessage: prismaErrorHandler(err, 'فشل إرسال الإشعار'),
       });
     }
   });

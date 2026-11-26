@@ -18,6 +18,7 @@ import { subscriptionRoutes } from './routes/subscription.routes.js';
 import { adminRoutes } from './routes/admin.routes.js';
 import { settingsRoutes } from './routes/settings.routes.js';
 import { notificationRoutes } from './routes/notification.routes.js';
+import { maintenanceMiddleware } from './middlewares/maintenanceMiddleware.js';
 
 export async function buildApp() {
   const app = Fastify({
@@ -43,6 +44,9 @@ export async function buildApp() {
       done(err as Error, undefined);
     }
   });
+
+  // Global Maintenance Mode Hook (503 Service Unavailable when enabled)
+  app.addHook('preHandler', maintenanceMiddleware);
 
   // Base Health Check
   app.get('/health', async () => {

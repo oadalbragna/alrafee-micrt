@@ -28,6 +28,7 @@ import { prisma } from '../../../infrastructure/database/prisma.js';
 import { verifyTempToken } from '../../../infrastructure/security/jwt.js';
 import { defaultEmailService } from '../../../infrastructure/email/EmailService.js';
 import { hashPassword } from '../../../infrastructure/security/password.js';
+import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export const authRoutes: FastifyPluginAsync = async (
   fastify: FastifyInstance
@@ -592,7 +593,7 @@ export const authRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'AVATAR_UPLOAD_FAILED',
-        errorMessage: err.message || 'فشل رفع الصورة الشخصية',
+        errorMessage: prismaErrorHandler(err, 'فشل رفع الصورة الشخصية'),
       });
     }
   });
@@ -675,7 +676,7 @@ export const authRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'فشل تحديث بيانات الملف الشخصي',
+        errorMessage: prismaErrorHandler(err, 'فشل تحديث بيانات الملف الشخصي'),
       });
     }
   });
@@ -731,7 +732,7 @@ export const authRoutes: FastifyPluginAsync = async (
       return reply.status(400).send({
         success: false,
         errorCode: 'OPERATION_FAILED',
-        errorMessage: err.message || 'فشل تنفيذ طلب حذف الحساب',
+        errorMessage: prismaErrorHandler(err, 'فشل تنفيذ طلب حذف الحساب'),
       });
     }
   });
