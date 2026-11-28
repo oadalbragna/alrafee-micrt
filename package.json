@@ -13,7 +13,7 @@
     "db:seed": "node dist/infrastructure/database/seed.js",
     "prisma:generate": "prisma generate && node scripts/patch-prisma-wasm.js",
     "postinstall": "node scripts/patch-prisma-wasm.js",
-    "test": "tsx --test tests/**/*.test.ts"
+    "test": "NODE_ENV=test tsx --test tests/**/*.test.ts"
   },
   "keywords": [
     "mikrotik",

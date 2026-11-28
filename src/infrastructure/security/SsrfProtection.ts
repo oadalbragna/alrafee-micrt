@@ -308,11 +308,11 @@ export class SsrfProtection {
       };
     }
 
-    // Determine whether private RFC 1918 IPs are allowed via env or explicit argument
+    // Determine whether private RFC 1918 IPs are allowed via explicit argument or env fallback
     const permitPrivate =
-      allowPrivateIps === true ||
-      process.env['ALLOW_PRIVATE_ROUTER_IPS'] === 'true' ||
-      process.env['NODE_ENV'] === 'test';
+      allowPrivateIps !== undefined
+        ? allowPrivateIps
+        : (process.env['ALLOW_PRIVATE_ROUTER_IPS'] === 'true' || process.env['NODE_ENV'] === 'test');
 
     // 2. Direct IP evaluation
     if (net.isIPv4(trimmed)) {

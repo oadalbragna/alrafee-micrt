@@ -23,6 +23,7 @@ import { InactiveUserException } from '../../../domain/exceptions/InactiveUserEx
 import { PendingApprovalException } from '../../../domain/exceptions/PendingApprovalException.js';
 import { ConflictException } from '../../../domain/exceptions/ConflictException.js';
 import { InvalidOtpException } from '../../../domain/exceptions/OtpExceptions.js';
+import { MaintenanceException } from '../../../domain/exceptions/MaintenanceException.js';
 import { authMiddleware } from '../middlewares/authMiddleware.js';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { verifyTempToken } from '../../../infrastructure/security/jwt.js';
@@ -73,6 +74,29 @@ export const authRoutes: FastifyPluginAsync = async (
         data: result,
       });
     } catch (err: any) {
+      if (
+        err instanceof MaintenanceException ||
+        err?.name === 'MaintenanceException' ||
+        err?.errorCode === 'MAINTENANCE' ||
+        err?.code === 'MAINTENANCE'
+      ) {
+        return reply.status(503).send({
+          success: false,
+          errorCode: 'MAINTENANCE',
+          message:
+            err.message ||
+            err.messageAr ||
+            'النظام تحت الصيانة حالياً، يرجى المحاولة لاحقاً',
+          errorMessage:
+            err.message ||
+            err.messageAr ||
+            'النظام تحت الصيانة حالياً، يرجى المحاولة لاحقاً',
+          messageAr: err.messageAr,
+          messageEn: err.messageEn,
+          expectedEndAt: err.expectedEndAt ?? null,
+        });
+      }
+
       if (
         err instanceof PendingApprovalException ||
         err.name === 'PendingApprovalException' ||

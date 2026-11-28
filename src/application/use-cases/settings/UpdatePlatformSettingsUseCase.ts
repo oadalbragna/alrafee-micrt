@@ -190,9 +190,19 @@ export class UpdatePlatformSettingsUseCase {
       const safeData = { ...updateData };
       delete safeData.update;
       delete safeData.maintenance;
-      updated = await this.prisma.platformSettings.update({
+      updated = await (this.prisma.platformSettings as any).update({
         where: { id: currentSettings.id },
         data: safeData,
+        select: {
+          id: true,
+          supportEmail: true,
+          whatsappNumbers: true,
+          primaryColorHex: true,
+          accentColorHex: true,
+          appName: true,
+          defaultTrialDays: true,
+          updatedAt: true,
+        },
       });
       // Attach in-memory values
       if (updateData.update) updated.update = updateData.update;

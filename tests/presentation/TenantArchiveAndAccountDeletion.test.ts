@@ -25,6 +25,7 @@ describe('Tenant Archive, Restore, Permanent Delete, Login Security & Self-Delet
   const originalRetentionDays = process.env.ARCHIVE_RETENTION_DAYS;
 
   before(async () => {
+    process.env.NODE_ENV = 'test';
     // Strict safety assertion: NEVER run destructive tests against non-local database
     const dbUrl = process.env.DATABASE_URL || '';
     assert.ok(

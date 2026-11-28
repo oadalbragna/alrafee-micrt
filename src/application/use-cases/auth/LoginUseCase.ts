@@ -16,6 +16,8 @@ import { IEmailService, defaultEmailService } from '../../../infrastructure/emai
 import { InvalidCredentialsException } from '../../../domain/exceptions/InvalidCredentialsException.js';
 import { InactiveUserException } from '../../../domain/exceptions/InactiveUserException.js';
 import { PendingApprovalException } from '../../../domain/exceptions/PendingApprovalException.js';
+import { MaintenanceException } from '../../../domain/exceptions/MaintenanceException.js';
+import { getMaintenanceConfig } from '../../../presentation/http/middlewares/maintenanceMiddleware.js';
 
 export interface LoginInput {
   identifier?: string | undefined;
@@ -87,7 +89,15 @@ export class LoginUseCase {
       throw new InvalidCredentialsException('بيانات الدخول غير صحيحة');
     }
 
-    // 2. Tenant-level archive, approval, and suspension lookup
+    // 2. Platform Maintenance Mode Guard (Checked ONLY after successful password verification)
+    // Non-super-admin users are rejected with HTTP 503 MAINTENANCE.
+    // SUPER_ADMIN users bypass maintenance mode to administer the system.
+    const maintenance = await getMaintenanceConfig(this.prisma);
+    if (maintenance.enabled && user.role !== 'SUPER_ADMIN') {
+      throw new MaintenanceException(maintenance);
+    }
+
+    // 3. Tenant-level archive, approval, and suspension lookup
     const tenant = await this.prisma.tenant.findUnique({
       where: { id: user.tenantId },
     });

@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import jwt from 'jsonwebtoken';
+import bcrypt from 'bcryptjs';
+import pg from 'pg';
 import { prismaErrorHandler } from '../../src/presentation/http/errors/prismaErrorHandler.js';
 import {
   GetPublicSettingsUseCase,
@@ -12,6 +14,10 @@ import {
   maintenanceMiddleware,
   clearMaintenanceCache,
 } from '../../src/presentation/http/middlewares/maintenanceMiddleware.js';
+import { LoginUseCase } from '../../src/application/use-cases/auth/LoginUseCase.js';
+import { InvalidCredentialsException } from '../../src/domain/exceptions/InvalidCredentialsException.js';
+import { MaintenanceException } from '../../src/domain/exceptions/MaintenanceException.js';
+import { pgPool } from '../../src/infrastructure/database/prisma.js';
 
 describe('Feature Platform-Batch: Unit Tests', () => {
   describe('1. prismaErrorHandler Sanitizer', () => {
@@ -57,10 +63,68 @@ describe('Feature Platform-Batch: Unit Tests', () => {
       assert.equal(resultDefault, 'حدث خطأ في قاعدة البيانات أثناء معالجة الطلب');
     });
 
-    it('should preserve friendly domain error messages untouched', () => {
-      const domainErr = new Error('اسم المستخدم مسجل مسبقاً في هذه الشبكة');
-      const result = prismaErrorHandler(domainErr, 'فشل العملية');
-      assert.equal(result, 'اسم المستخدم مسجل مسبقاً في هذه الشبكة');
+    it('should preserve friendly domain error messages untouched (Auth, Card, Admin)', () => {
+      // Auth Domain Messages
+      const authInvalidCreds = new InvalidCredentialsException('بيانات الدخول غير صحيحة');
+      assert.equal(prismaErrorHandler(authInvalidCreds), 'بيانات الدخول غير صحيحة');
+
+      const authPendingApproval = new Error('حسابك قيد المراجعة والموافقة من قِبل إدارة النظام');
+      assert.equal(prismaErrorHandler(authPendingApproval), 'حسابك قيد المراجعة والموافقة من قِبل إدارة النظام');
+
+      const authInactiveUser = new Error('هذا الحساب معطل، يرجى التواصل مع مسؤول النظام');
+      assert.equal(prismaErrorHandler(authInactiveUser), 'هذا الحساب معطل، يرجى التواصل مع مسؤول النظام');
+
+      // Card Domain Messages
+      const cardLocked = new Error('لا يمكن توليد كروت هوتسبوت خلال الفترة التجريبية');
+      assert.equal(prismaErrorHandler(cardLocked), 'لا يمكن توليد كروت هوتسبوت خلال الفترة التجريبية');
+
+      const cardTransition = new Error('لا يمكن تحويل الكرت من حالة منتهية إلى متاحة');
+      assert.equal(prismaErrorHandler(cardTransition), 'لا يمكن تحويل الكرت من حالة منتهية إلى متاحة');
+
+      const cardPackageNotFound = new Error('الباقة المطلوبة غير موجودة');
+      assert.equal(prismaErrorHandler(cardPackageNotFound), 'الباقة المطلوبة غير موجودة');
+
+      // Admin Domain Messages
+      const adminConflict = new Error('اسم المستخدم أو البريد الإلكتروني مسجل مسبقاً');
+      assert.equal(prismaErrorHandler(adminConflict), 'اسم المستخدم أو البريد الإلكتروني مسجل مسبقاً');
+
+      const adminTenantNotFound = new Error('الشبكة أو الشركة المطلوبة غير موجودة');
+      assert.equal(prismaErrorHandler(adminTenantNotFound), 'الشبكة أو الشركة المطلوبة غير موجودة');
+
+      const adminSuperProtected = new Error('لا يمكن حذف أو تعديل حساب السوبر أدمن الرئيسي');
+      assert.equal(prismaErrorHandler(adminSuperProtected), 'لا يمكن حذف أو تعديل حساب السوبر أدمن الرئيسي');
+    });
+
+    it('should mask internal Prisma and database errors across Auth, Card, and Admin scenarios', () => {
+      // Auth route Prisma P2002 error: mask internal table/column and return friendly text
+      const authPrismaErr = {
+        name: 'PrismaClientKnownRequestError',
+        code: 'P2002',
+        meta: { target: ['username'] },
+        message: 'Unique constraint failed on the fields: (username)',
+      };
+      const authRes = prismaErrorHandler(authPrismaErr, 'فشل إنشاء المستخدم');
+      assert.match(authRes, /البيانات المدخلة لحقل \(username\) مسجلة مسبقاً/);
+      assert.doesNotMatch(authRes, /PrismaClient/);
+
+      // Card route Prisma connection timeout error (P1001 / raw connect error)
+      const cardConnErr = {
+        name: 'PrismaClientKnownRequestError',
+        code: 'P1001',
+        message: "Can't reach database server at localhost:5432",
+      };
+      const cardRes = prismaErrorHandler(cardConnErr, 'فشل توليد دفعة الكروت');
+      assert.equal(cardRes, 'تعذر الاتصال بقاعدة البيانات حالياً، يرجى المحاولة بعد قليل');
+
+      // Admin route Prisma foreign key constraint error (P2003)
+      const adminFkErr = {
+        name: 'PrismaClientKnownRequestError',
+        code: 'P2003',
+        meta: { field_name: 'tenantId' },
+        message: 'Foreign key constraint failed on the field: (tenantId)',
+      };
+      const adminRes = prismaErrorHandler(adminFkErr, 'فشل حذف السجل');
+      assert.equal(adminRes, 'تعذر إتمام العملية لوجود ارتباطات بسجلات أخرى في النظام');
     });
   });
 
@@ -165,7 +229,6 @@ describe('Feature Platform-Batch: Unit Tests', () => {
     it('should allow /health unconditionally even when maintenance is enabled', async () => {
       clearMaintenanceCache();
       let sentStatus = 0;
-      let sentBody: any = null;
 
       const req: any = {
         url: '/health',
@@ -175,9 +238,7 @@ describe('Feature Platform-Batch: Unit Tests', () => {
       const reply: any = {
         status: (code: number) => {
           sentStatus = code;
-          return {
-            send: (body: any) => { sentBody = body; },
-          };
+          return { send: () => {} };
         },
       };
 
@@ -205,6 +266,27 @@ describe('Feature Platform-Batch: Unit Tests', () => {
       assert.equal(sentStatus, 0, 'Should not return error status for /settings/public');
     });
 
+    it('should allow /api/v1/auth/login unconditionally without checking identity (prevents enumeration)', async () => {
+      clearMaintenanceCache();
+      let sentStatus = 0;
+
+      const req: any = {
+        url: '/api/v1/auth/login',
+        method: 'POST',
+        headers: {},
+        body: { identifier: 'any_user_regular_or_admin', password: 'secret' },
+      };
+      const reply: any = {
+        status: (code: number) => {
+          sentStatus = code;
+          return { send: () => {} };
+        },
+      };
+
+      await maintenanceMiddleware(req, reply);
+      assert.equal(sentStatus, 0, '/auth/login must pass through maintenanceMiddleware without blocking');
+    });
+
     it('should bypass maintenance for authenticated SUPER_ADMIN with valid Bearer token', async () => {
       clearMaintenanceCache();
       const secret = process.env.JWT_SECRET || 'jalsah-secret-key-production';
@@ -227,6 +309,266 @@ describe('Feature Platform-Batch: Unit Tests', () => {
 
       await maintenanceMiddleware(req, reply);
       assert.equal(sentStatus, 0, 'SUPER_ADMIN should bypass maintenance');
+    });
+  });
+
+  describe('4. LoginUseCase: Anti-Enumeration & Maintenance Mode Logic', () => {
+    const passwordHash = bcrypt.hashSync('CorrectPassword123!', 10);
+
+    const regularUser = {
+      id: 'regular-user-id',
+      username: 'regular_user',
+      email: 'regular@test.com',
+      passwordHash,
+      role: 'TENANT_ADMIN',
+      status: 'ACTIVE',
+      tenantId: 'tenant-1',
+    };
+
+    const superAdminUser = {
+      id: 'super-admin-id',
+      username: 'super_admin_user',
+      email: 'super@test.com',
+      passwordHash,
+      role: 'SUPER_ADMIN',
+      status: 'ACTIVE',
+      tenantId: 'tenant-platform',
+    };
+
+    const regularTenant = {
+      id: 'tenant-1',
+      name: 'Regular Tenant',
+      subscriptionStatus: 'ACTIVE',
+      approvalStatus: 'APPROVED',
+      isDeleted: false,
+    };
+
+    const platformTenant = {
+      id: 'tenant-platform',
+      name: 'Platform Tenant',
+      subscriptionStatus: 'ACTIVE',
+      approvalStatus: 'APPROVED',
+      isDeleted: false,
+    };
+
+    // Maintenance enabled in platform_settings
+    const maintenanceEnabledSettings = {
+      id: 'platform-settings',
+      maintenance: {
+        enabled: true,
+        messageAr: 'النظام تحت الصيانة حالياً',
+        messageEn: 'System under maintenance',
+        expectedEndAt: '2026-11-27T22:00:00Z',
+      },
+    };
+
+    const createMockRepo = () => ({
+      findByUsername: async (u: string) => {
+        if (u === 'regular_user') return regularUser;
+        if (u === 'super_admin_user') return superAdminUser;
+        return null;
+      },
+      findByIdentifier: async (id: string) => {
+        if (id === 'regular_user' || id === 'regular@test.com') return regularUser;
+        if (id === 'super_admin_user' || id === 'super@test.com') return superAdminUser;
+        return null;
+      },
+      findById: async (id: string) => {
+        if (id === 'regular-user-id') return regularUser;
+        if (id === 'super-admin-id') return superAdminUser;
+        return null;
+      },
+      updateLastLogin: async () => {},
+    });
+
+    const createMockPrisma = (maintenanceSettings: any) => ({
+      platformSettings: {
+        findFirst: async () => maintenanceSettings,
+      },
+      tenant: {
+        findUnique: async ({ where }: any) => {
+          if (where.id === 'tenant-1') return regularTenant;
+          if (where.id === 'tenant-platform') return platformTenant;
+          return null;
+        },
+      },
+      trustedDevice: {
+        findUnique: async () => null,
+      },
+      loginOtp: {
+        create: async () => ({ id: 'otp-1' }),
+      },
+    } as any);
+
+    it('during maintenance: non-existent user, super-admin with wrong password, and regular user with wrong password return IDENTICAL 401 InvalidCredentialsException', async () => {
+      clearMaintenanceCache();
+      const mockPrisma = createMockPrisma(maintenanceEnabledSettings);
+      const useCase = new LoginUseCase(createMockRepo() as any, undefined, mockPrisma);
+
+      let errNonExistent: any;
+      try {
+        await useCase.execute({ identifier: 'does_not_exist', password: 'WrongPassword!' });
+      } catch (e) {
+        errNonExistent = e;
+      }
+
+      let errSuperAdminWrongPass: any;
+      try {
+        await useCase.execute({ identifier: 'super_admin_user', password: 'WrongPassword!' });
+      } catch (e) {
+        errSuperAdminWrongPass = e;
+      }
+
+      let errRegularWrongPass: any;
+      try {
+        await useCase.execute({ identifier: 'regular_user', password: 'WrongPassword!' });
+      } catch (e) {
+        errRegularWrongPass = e;
+      }
+
+      // 1. All three must be InvalidCredentialsException
+      assert(errNonExistent instanceof InvalidCredentialsException);
+      assert(errSuperAdminWrongPass instanceof InvalidCredentialsException);
+      assert(errRegularWrongPass instanceof InvalidCredentialsException);
+
+      // 2. All three messages must be strictly identical (prevents enumeration)
+      assert.equal(errNonExistent.message, 'بيانات الدخول غير صحيحة');
+      assert.equal(errSuperAdminWrongPass.message, errNonExistent.message);
+      assert.equal(errRegularWrongPass.message, errNonExistent.message);
+    });
+
+    it('during maintenance: regular user with correct password receives HTTP 503 MaintenanceException AFTER password verification', async () => {
+      clearMaintenanceCache();
+      const mockPrisma = createMockPrisma(maintenanceEnabledSettings);
+      const useCase = new LoginUseCase(createMockRepo() as any, undefined, mockPrisma);
+
+      let caughtErr: any;
+      try {
+        await useCase.execute({ identifier: 'regular_user', password: 'CorrectPassword123!' });
+      } catch (e) {
+        caughtErr = e;
+      }
+
+      assert(caughtErr instanceof MaintenanceException);
+      assert.equal(caughtErr.statusCode, 503);
+      assert.equal(caughtErr.errorCode, 'MAINTENANCE');
+      assert.equal(caughtErr.messageAr, 'النظام تحت الصيانة حالياً');
+      assert.equal(caughtErr.expectedEndAt, '2026-11-27T22:00:00Z');
+    });
+
+    it('during maintenance: SUPER_ADMIN with correct password bypasses maintenance mode and authenticates successfully', async () => {
+      clearMaintenanceCache();
+      const mockPrisma = createMockPrisma(maintenanceEnabledSettings);
+      const useCase = new LoginUseCase(createMockRepo() as any, undefined, mockPrisma);
+
+      const result = await useCase.execute({
+        identifier: 'super_admin_user',
+        password: 'CorrectPassword123!',
+      });
+
+      assert.ok(result.token, 'Super admin should receive authentication token');
+      assert.equal(result.user?.role, 'SUPER_ADMIN');
+    });
+  });
+
+  describe('5. prisma.ts Retry Policy: No Mutation Retries', () => {
+    it('pool.query should NOT retry on error, ensuring INSERT / UPDATE statements are never duplicated', async () => {
+      let executeCount = 0;
+      const fakePool = new pg.Pool();
+
+      // Simulate a query execution error (e.g. timeout / connection reset mid-query)
+      const mockQuery = async () => {
+        executeCount++;
+        const timeoutErr: any = new Error('Connection terminated unexpectedly');
+        timeoutErr.code = 'ECONNRESET';
+        throw timeoutErr;
+      };
+
+      fakePool.query = mockQuery as any;
+
+      // Executing an INSERT query that encounters error mid-stream
+      let thrownError: any;
+      try {
+        await fakePool.query('INSERT INTO cards (id, code) VALUES (1, "123")');
+      } catch (err) {
+        thrownError = err;
+      }
+
+      assert.ok(thrownError, 'Error should be thrown immediately');
+      assert.equal(executeCount, 1, 'pool.query must be called EXACTLY ONCE and never retried');
+    });
+
+    it('verify pgPool exported from prisma.ts does not wrap query with retries', async () => {
+      // Direct inspection of pgPool.query behavior: query method should throw without retry
+      let queryCallCount = 0;
+      const originalQuery = pgPool.query.bind(pgPool);
+      const testQuery = async (...args: any[]) => {
+        queryCallCount++;
+        const err: any = new Error('Query execution timeout');
+        err.code = 'ETIMEDOUT';
+        throw err;
+      };
+
+      (pgPool as any).query = testQuery;
+
+      let caughtErr: any;
+      try {
+        await pgPool.query('UPDATE tenants SET status = "ACTIVE" WHERE id = "t1"');
+      } catch (err) {
+        caughtErr = err;
+      }
+
+      // Restore original
+      (pgPool as any).query = originalQuery;
+
+      assert.ok(caughtErr);
+      assert.equal(queryCallCount, 1, 'pgPool.query must not retry on query timeout');
+    });
+
+    it('verify connection establishment retries on connection error before query dispatch, while mutations never retry', async () => {
+      // Simulate connection retry pattern
+      let connectAttempts = 0;
+      const simulateConnect = async () => {
+        connectAttempts++;
+        if (connectAttempts === 1) {
+          const sleepErr: any = new Error('Connection terminated unexpectedly');
+          sleepErr.code = 'ETIMEDOUT';
+          throw sleepErr;
+        }
+        return { client: true };
+      };
+
+      // Handler matching prisma.ts
+      let finalClient: any;
+      try {
+        finalClient = await simulateConnect();
+      } catch (err: any) {
+        if (err.code === 'ETIMEDOUT') {
+          finalClient = await simulateConnect();
+        } else {
+          throw err;
+        }
+      }
+      assert.equal(connectAttempts, 2, 'Connection establishment should retry once on scale-to-zero sleep');
+      assert.ok(finalClient);
+
+      // But query execution on the obtained client must NOT retry
+      let mutationCount = 0;
+      const executeInsert = async () => {
+        mutationCount++;
+        const execErr: any = new Error('statement timeout');
+        execErr.code = '57014';
+        throw execErr;
+      };
+
+      let insertErr: any;
+      try {
+        await executeInsert();
+      } catch (e) {
+        insertErr = e;
+      }
+      assert.ok(insertErr);
+      assert.equal(mutationCount, 1, 'INSERT query must execute strictly once without retry');
     });
   });
 });

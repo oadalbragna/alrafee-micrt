@@ -32,7 +32,7 @@ function createPgPool(): pg.Pool {
     ...(isLocal ? {} : { ssl: { rejectUnauthorized: false } }),
   });
 
-  // Neon wake-up retry helper: detects timeouts / scale-to-zero connection dropouts
+  // Neon wake-up retry helper: detects timeouts / scale-to-zero connection dropouts during connection establishment
   const isNeonSleepError = (err: any): boolean => {
     if (!err) return false;
     const msg = String(err.message || '');
@@ -45,21 +45,8 @@ function createPgPool(): pg.Pool {
     );
   };
 
-  // Wrap query with a single retry on timeout (for Neon scale-to-zero wakeup)
-  const originalQuery = pool.query.bind(pool);
-  (pool as any).query = async function (...args: any[]) {
-    try {
-      return await (originalQuery as any)(...args);
-    } catch (err: any) {
-      if (isNeonSleepError(err)) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        return await (originalQuery as any)(...args);
-      }
-      throw err;
-    }
-  };
-
-  // Wrap connect with a single retry on timeout
+  // Retry ONLY on connection establishment failure or connection timeout before any query is dispatched.
+  // NEVER retry queries (pool.query) on timeout or execution error to prevent duplicate INSERT / UPDATE mutations.
   const originalConnect = pool.connect.bind(pool);
   (pool as any).connect = async function (...args: any[]) {
     try {

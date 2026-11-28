@@ -76,8 +76,8 @@ function isSuperAdminToken(authHeader?: string): boolean {
  * Exclusions:
  * 1. /health
  * 2. /api/v1/settings/public (and /settings/public)
- * 3. SUPER_ADMIN authenticated requests (Bearer token)
- * 4. SUPER_ADMIN login attempts via POST /api/v1/auth/login
+ * 3. /api/v1/auth/login (and /auth/login) - allowed unconditionally to prevent account enumeration
+ * 4. SUPER_ADMIN authenticated requests (Bearer token)
  */
 export async function maintenanceMiddleware(
   request: FastifyRequest,
@@ -85,8 +85,13 @@ export async function maintenanceMiddleware(
 ): Promise<void> {
   const url = (request.url || '').split('?')[0] || '';
 
-  // 1. Unconditional whitelist routes: /health and /settings/public
-  if (url === '/health' || url.endsWith('/health') || url.includes('/settings/public')) {
+  // 1. Unconditional whitelist routes: /health, /settings/public, and /auth/login
+  if (
+    url === '/health' ||
+    url.endsWith('/health') ||
+    url.includes('/settings/public') ||
+    url.includes('/auth/login')
+  ) {
     return;
   }
 
@@ -100,34 +105,7 @@ export async function maintenanceMiddleware(
     return;
   }
 
-  // 3. Check if this is a SUPER_ADMIN login request
-  if (url.includes('/auth/login') && request.method === 'POST') {
-    const body = (request.body as any) || {};
-    const identifier = body.identifier || body.username || body.email;
-
-    if (identifier && typeof identifier === 'string') {
-      try {
-        const user = await defaultPrisma.user.findFirst({
-          where: {
-            OR: [
-              { username: identifier.trim() },
-              { email: identifier.trim() },
-            ],
-          },
-          select: { role: true },
-        });
-
-        if (user?.role === 'SUPER_ADMIN') {
-          // Allow super admin to proceed to authentication
-          return;
-        }
-      } catch (_err) {
-        // Fall through to 503 if user lookup fails
-      }
-    }
-  }
-
-  // 4. Also check OTP verification if called by a super admin with tempToken
+  // 3. Also check OTP verification if called by a super admin with tempToken
   if (url.includes('/auth/verify-login-otp') && request.method === 'POST') {
     const body = (request.body as any) || {};
     if (body.tempToken) {
@@ -141,7 +119,7 @@ export async function maintenanceMiddleware(
     }
   }
 
-  // 5. Reject all other traffic with HTTP 503 MAINTENANCE
+  // 4. Reject all other traffic with HTTP 503 MAINTENANCE
   return reply.status(503).send({
     success: false,
     errorCode: 'MAINTENANCE',
