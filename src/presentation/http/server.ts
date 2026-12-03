@@ -18,6 +18,7 @@ import { subscriptionRoutes } from './routes/subscription.routes.js';
 import { adminRoutes } from './routes/admin.routes.js';
 import { settingsRoutes } from './routes/settings.routes.js';
 import { notificationRoutes } from './routes/notification.routes.js';
+import { legalRoutes } from './routes/legal.routes.js';
 import { maintenanceMiddleware } from './middlewares/maintenanceMiddleware.js';
 
 export async function buildApp() {
@@ -52,6 +53,9 @@ export async function buildApp() {
   app.get('/health', async () => {
     return { status: 'ok', timestamp: new Date().toISOString() };
   });
+
+  // Public Legal Pages (/privacy & /delete-account)
+  await app.register(legalRoutes);
 
   // API v1 Auth Routes (Public)
   await app.register(authRoutes, { prefix: '/api/v1/auth' });
