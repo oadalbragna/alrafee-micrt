@@ -6,10 +6,12 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/presentation/http/server.js';
 import { signToken, verifyToken } from '../../src/infrastructure/security/jwt.js';
 import { seedDefaultTenant } from '../../src/infrastructure/database/seed.js';
+import { createActiveTestTenant, deleteTestTenant } from '../helpers/testTenantHelper.js';
 
 describe('Authentication & Route Protection Integration Tests', () => {
   let app: FastifyInstance;
@@ -17,12 +19,13 @@ describe('Authentication & Route Protection Integration Tests', () => {
   let validToken: string;
 
   before(async () => {
-    tenantId = await seedDefaultTenant();
+    await seedDefaultTenant();
+    tenantId = await createActiveTestTenant('auth-routes');
     app = await buildApp();
     await app.ready();
 
     validToken = signToken({
-      userId: 'faf42d70-d122-40eb-8075-999441fd7096',
+      userId: randomUUID(),
       tenantId,
       role: 'TENANT_ADMIN',
     });
@@ -30,6 +33,7 @@ describe('Authentication & Route Protection Integration Tests', () => {
 
   after(async () => {
     await app.close();
+    await deleteTestTenant(tenantId);
   });
 
   describe('POST /api/v1/auth/login', () => {
