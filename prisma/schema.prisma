@@ -550,6 +550,8 @@ model PlatformSettings {
   accentColorHex  String?
   appName         String   @default("Jalsah")
   defaultTrialDays Int     @default(7)
+  maintenance     Json?
+  update          Json?
   updatedAt       DateTime @updatedAt
 
   @@map("platform_settings")

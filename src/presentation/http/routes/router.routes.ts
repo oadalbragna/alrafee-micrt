@@ -23,6 +23,7 @@ import { PrismaRouterRepository } from '../../../infrastructure/database/reposit
 import { AuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
 import { authMiddleware } from '../middlewares/authMiddleware.js';
 import { subscriptionMiddleware } from '../middlewares/subscriptionMiddleware.js';
+import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export const routerRoutes: FastifyPluginAsync = async (fastify: FastifyInstance): Promise<void> => {
   // Apply JWT authentication and subscription preHandler hooks to all router endpoints
@@ -272,7 +273,7 @@ export const routerRoutes: FastifyPluginAsync = async (fastify: FastifyInstance)
         return reply.status(403).send({
           success: false,
           errorCode: 'MAX_ROUTERS_LIMIT_EXCEEDED',
-          errorMessage: err.message || 'وصلت للحد الأقصى من الراوترات المسموح به في خطتك الحالية',
+          errorMessage: prismaErrorHandler(err, 'وصلت للحد الأقصى من الراوترات المسموح به في خطتك الحالية'),
         });
       }
 
@@ -288,7 +289,7 @@ export const routerRoutes: FastifyPluginAsync = async (fastify: FastifyInstance)
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to create router',
+        errorMessage: prismaErrorHandler(err, 'Failed to create router'),
       });
     }
   });
@@ -312,7 +313,7 @@ export const routerRoutes: FastifyPluginAsync = async (fastify: FastifyInstance)
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to list routers',
+        errorMessage: prismaErrorHandler(err, 'Failed to list routers'),
       });
     }
   });
@@ -382,7 +383,7 @@ export const routerRoutes: FastifyPluginAsync = async (fastify: FastifyInstance)
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to update router',
+        errorMessage: prismaErrorHandler(err, 'Failed to update router'),
       });
     }
   });
@@ -427,7 +428,7 @@ export const routerRoutes: FastifyPluginAsync = async (fastify: FastifyInstance)
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to delete router',
+        errorMessage: prismaErrorHandler(err, 'Failed to delete router'),
       });
     }
   });

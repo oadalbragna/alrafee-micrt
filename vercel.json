@@ -10,6 +10,8 @@
   },
   "rewrites": [
     { "source": "/health", "destination": "/api/index" },
+    { "source": "/privacy", "destination": "/api/index" },
+    { "source": "/delete-account", "destination": "/api/index" },
     { "source": "/api/:path*", "destination": "/api/index" }
   ]
 }

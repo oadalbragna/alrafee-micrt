@@ -26,6 +26,7 @@ import { TrialCardGenerationLockedException } from '../../../domain/exceptions/T
 import { subscriptionGuard } from '../../../infrastructure/security/SubscriptionGuard.js';
 import { authMiddleware } from '../middlewares/authMiddleware.js';
 import { subscriptionMiddleware } from '../middlewares/subscriptionMiddleware.js';
+import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export const cardRoutes: FastifyPluginAsync = async (
   fastify: FastifyInstance
@@ -125,7 +126,7 @@ export const cardRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to generate card batch',
+        errorMessage: prismaErrorHandler(err, 'Failed to generate card batch'),
       });
     }
   });
@@ -146,7 +147,7 @@ export const cardRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to list card batches',
+        errorMessage: prismaErrorHandler(err, 'Failed to list card batches'),
       });
     }
   });
@@ -184,7 +185,7 @@ export const cardRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to list cards',
+        errorMessage: prismaErrorHandler(err, 'Failed to list cards'),
       });
     }
   });
@@ -253,7 +254,7 @@ export const cardRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to update card status',
+        errorMessage: prismaErrorHandler(err, 'Failed to update card status'),
       });
     }
   });

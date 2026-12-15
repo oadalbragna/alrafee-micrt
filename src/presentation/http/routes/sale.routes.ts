@@ -18,6 +18,7 @@ import { AuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
 import { InvalidCardTransitionException } from '../../../domain/exceptions/InvalidCardTransitionException.js';
 import { authMiddleware } from '../middlewares/authMiddleware.js';
 import { subscriptionMiddleware } from '../middlewares/subscriptionMiddleware.js';
+import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export const saleRoutes: FastifyPluginAsync = async (
   fastify: FastifyInstance
@@ -59,7 +60,7 @@ export const saleRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to get today sales total',
+        errorMessage: prismaErrorHandler(err, 'Failed to get today sales total'),
       });
     }
   });
@@ -131,7 +132,7 @@ export const saleRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to record sale transaction',
+        errorMessage: prismaErrorHandler(err, 'Failed to record sale transaction'),
       });
     }
   });
@@ -169,7 +170,7 @@ export const saleRoutes: FastifyPluginAsync = async (
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: err.message || 'Failed to list sales',
+        errorMessage: prismaErrorHandler(err, 'Failed to list sales'),
       });
     }
   });

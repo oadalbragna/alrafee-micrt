@@ -6,21 +6,26 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { FastifyInstance } from 'fastify';
 import { buildApp } from '../../src/presentation/http/server.js';
 import { signToken } from '../../src/infrastructure/security/jwt.js';
+import { createActiveTestTenant, deleteTestTenant } from '../helpers/testTenantHelper.js';
 
 describe('Card Routes HTTP Integration Tests', () => {
   let app: FastifyInstance;
+  let tenantId: string;
   let authHeaders: { authorization: string };
 
   before(async () => {
+    tenantId = await createActiveTestTenant('card-routes');
+
     app = await buildApp();
     await app.ready();
 
     const token = signToken({
-      userId: 'faf42d70-d122-40eb-8075-999441fd7096',
-      tenantId: '372c6d84-b67d-4ad0-887c-1afcd6a8e5ba',
+      userId: randomUUID(),
+      tenantId,
       role: 'TENANT_ADMIN',
     });
     authHeaders = { authorization: `Bearer ${token}` };
@@ -28,6 +33,7 @@ describe('Card Routes HTTP Integration Tests', () => {
 
   after(async () => {
     await app.close();
+    await deleteTestTenant(tenantId);
   });
 
   it('POST /api/v1/cards/generate-batch with invalid payload should return 400 VALIDATION_ERROR', async () => {

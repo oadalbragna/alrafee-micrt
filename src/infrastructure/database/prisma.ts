@@ -22,10 +22,45 @@ function createPgPool(): pg.Pool {
   // Strip sslmode from URL so pg doesn't override ssl: { rejectUnauthorized: false }
   const connectionString = rawUrl.replace(/([?&])sslmode=[^&]*(&|$)/, '$1').replace(/[?&]$/, '');
   const isLocal = connectionString.includes('127.0.0.1') || connectionString.includes('localhost');
-  return new pg.Pool({
+  const isProduction = process.env['NODE_ENV'] === 'production';
+
+  const pool = new pg.Pool({
     connectionString,
+    max: isProduction ? 2 : 10,
+    idleTimeoutMillis: 15000,
+    connectionTimeoutMillis: 15000,
     ...(isLocal ? {} : { ssl: { rejectUnauthorized: false } }),
   });
+
+  // Neon wake-up retry helper: detects timeouts / scale-to-zero connection dropouts during connection establishment
+  const isNeonSleepError = (err: any): boolean => {
+    if (!err) return false;
+    const msg = String(err.message || '');
+    const code = String(err.code || '');
+    return (
+      code === 'ETIMEDOUT' ||
+      code === 'ECONNRESET' ||
+      code === '57P01' || // admin_shutdown
+      /timeout|Connection terminated unexpectedly|connection timeout|Can't reach database/i.test(msg)
+    );
+  };
+
+  // Retry ONLY on connection establishment failure or connection timeout before any query is dispatched.
+  // NEVER retry queries (pool.query) on timeout or execution error to prevent duplicate INSERT / UPDATE mutations.
+  const originalConnect = pool.connect.bind(pool);
+  (pool as any).connect = async function (...args: any[]) {
+    try {
+      return await (originalConnect as any)(...args);
+    } catch (err: any) {
+      if (isNeonSleepError(err)) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        return await (originalConnect as any)(...args);
+      }
+      throw err;
+    }
+  };
+
+  return pool;
 }
 
 export const pgPool = createPgPool();
