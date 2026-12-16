@@ -6,6 +6,7 @@
 
 import { FastifyRequest, FastifyReply } from 'fastify';
 import jwt from 'jsonwebtoken';
+import { getJwtSecret } from '../../../infrastructure/config/env.js';
 import { prisma as defaultPrisma } from '../../../infrastructure/database/prisma.js';
 import {
   DEFAULT_MAINTENANCE_CONFIG,
@@ -61,9 +62,9 @@ export async function getMaintenanceConfig(prisma = defaultPrisma): Promise<Publ
 function isSuperAdminToken(authHeader?: string): boolean {
   if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
   const token = authHeader.slice(7).trim();
-  const secret = process.env.JWT_SECRET || 'jalsah-secret-key-production';
 
   try {
+    const secret = getJwtSecret();
     const decoded = jwt.verify(token, secret) as any;
     return decoded?.role === 'SUPER_ADMIN';
   } catch {
@@ -109,8 +110,8 @@ export async function maintenanceMiddleware(
   if (url.includes('/auth/verify-login-otp') && request.method === 'POST') {
     const body = (request.body as any) || {};
     if (body.tempToken) {
-      const secret = process.env.JWT_SECRET || 'jalsah-secret-key-production';
       try {
+        const secret = getJwtSecret();
         const decoded = jwt.verify(body.tempToken, secret) as any;
         if (decoded?.role === 'SUPER_ADMIN') {
           return;

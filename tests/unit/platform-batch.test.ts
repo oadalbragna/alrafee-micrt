@@ -4,6 +4,7 @@ import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import pg from 'pg';
 import { prismaErrorHandler } from '../../src/presentation/http/errors/prismaErrorHandler.js';
+import { getJwtSecret } from '../../src/infrastructure/config/env.js';
 import {
   GetPublicSettingsUseCase,
   DEFAULT_MAINTENANCE_CONFIG,
@@ -289,7 +290,7 @@ describe('Feature Platform-Batch: Unit Tests', () => {
 
     it('should bypass maintenance for authenticated SUPER_ADMIN with valid Bearer token', async () => {
       clearMaintenanceCache();
-      const secret = process.env.JWT_SECRET || 'jalsah-secret-key-production';
+      const secret = getJwtSecret();
       const token = jwt.sign({ userId: 'super-admin-id', role: 'SUPER_ADMIN' }, secret);
 
       let sentStatus = 0;

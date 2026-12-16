@@ -29,6 +29,8 @@ export async function buildApp() {
     bodyLimit: 10 * 1024 * 1024, // 10MB to accommodate avatar image uploads
   });
 
+  validateStartupEnv(app.log);
+
   await app.register(cors, {
     origin: '*',
   });
@@ -51,7 +53,11 @@ export async function buildApp() {
 
   // Base Health Check
   app.get('/health', async () => {
-    return { status: 'ok', timestamp: new Date().toISOString() };
+    return {
+      status: 'ok',
+      schema: getSchemaHealthStatus(),
+      timestamp: new Date().toISOString(),
+    };
   });
 
   // Public Legal Pages (/privacy & /delete-account)
@@ -97,18 +103,48 @@ export async function buildApp() {
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { validateStartupEnv } from '../../infrastructure/config/env.js';
 import { pgPool } from '../../infrastructure/database/prisma.js';
 import { seedDefaultSubscriptionPlans } from '../../infrastructure/database/seed.js';
 
-let schemaEnsurePromise: Promise<void> | null = null;
+export type SchemaHealthStatus = 'ok' | 'warn';
 
-export async function ensureProductionSchema(log?: any) {
-  if (schemaEnsurePromise) return schemaEnsurePromise;
+let schemaEnsurePromise: Promise<SchemaHealthStatus> | null = null;
+let schemaHealthStatus: SchemaHealthStatus = 'ok';
 
-  schemaEnsurePromise = (async () => {
+export function getSchemaHealthStatus(): SchemaHealthStatus {
+  return schemaHealthStatus;
+}
+
+export function resetSchemaHealthStatusForTests(): void {
+  schemaEnsurePromise = null;
+  schemaHealthStatus = 'ok';
+}
+
+function sanitizeSchemaErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Unknown schema error');
+  return raw.replace(/postgres(?:ql)?:\/\/\S+/gi, 'postgresql://[REDACTED]');
+}
+
+export interface EnsureProductionSchemaDeps {
+  query?: (sql: string) => Promise<any>;
+  seedPlans?: () => Promise<void>;
+  force?: boolean;
+}
+
+export async function ensureProductionSchema(
+  log?: any,
+  deps?: EnsureProductionSchemaDeps
+): Promise<SchemaHealthStatus> {
+  if (schemaEnsurePromise && !deps?.force) return schemaEnsurePromise;
+
+  const queryFn = deps?.query ?? ((sql: string) => pgPool.query(sql));
+  const seedFn = deps?.seedPlans ?? seedDefaultSubscriptionPlans;
+
+  const run = (async (): Promise<SchemaHealthStatus> => {
     try {
       // 1. Ensure subscription_plans & requests exist
-      const checkPlans = await pgPool.query(
+      const checkPlans = await queryFn(
         `SELECT to_regclass('public.subscription_plans') AS tbl;`
       );
       if (!checkPlans.rows[0]?.tbl) {
@@ -163,9 +199,9 @@ export async function ensureProductionSchema(log?: any) {
             DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'subscription_requests_planId_fkey') THEN ALTER TABLE "subscription_requests" ADD CONSTRAINT "subscription_requests_planId_fkey" FOREIGN KEY ("planId") REFERENCES "subscription_plans"("id") ON DELETE RESTRICT ON UPDATE CASCADE; END IF; END $$;
           `;
         }
-        await pgPool.query(sql);
+        await queryFn(sql);
         try {
-          await pgPool.query(`
+          await queryFn(`
             INSERT INTO "_prisma_migrations" ("id", "checksum", "finished_at", "migration_name", "logs", "rolled_back_at", "started_at", "applied_steps_count")
             VALUES (gen_random_uuid()::text, '', now(), '20261024100000_add_subscription_plans_and_requests', '', null, now(), 1)
             ON CONFLICT ("migration_name") DO NOTHING;
@@ -175,10 +211,10 @@ export async function ensureProductionSchema(log?: any) {
       }
 
       // 2. Ensure manual_payment_methods & subscription_requests columns exist
-      const checkMethods = await pgPool.query(
+      const checkMethods = await queryFn(
         `SELECT to_regclass('public.manual_payment_methods') AS tbl;`
       );
-      const checkReceiptCol = await pgPool.query(
+      const checkReceiptCol = await queryFn(
         `SELECT column_name FROM information_schema.columns WHERE table_name = 'subscription_requests' AND column_name = 'receiptUrl';`
       );
       if (!checkMethods.rows[0]?.tbl || !checkReceiptCol.rows[0]?.column_name) {
@@ -217,9 +253,9 @@ export async function ensureProductionSchema(log?: any) {
             DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'subscription_requests_paymentMethodId_fkey') THEN ALTER TABLE "subscription_requests" ADD CONSTRAINT "subscription_requests_paymentMethodId_fkey" FOREIGN KEY ("paymentMethodId") REFERENCES "manual_payment_methods"("id") ON DELETE SET NULL ON UPDATE CASCADE; END IF; END $$;
           `;
         }
-        await pgPool.query(sql);
+        await queryFn(sql);
         try {
-          await pgPool.query(`
+          await queryFn(`
             INSERT INTO "_prisma_migrations" ("id", "checksum", "finished_at", "migration_name", "logs", "rolled_back_at", "started_at", "applied_steps_count")
             VALUES (gen_random_uuid()::text, '', now(), '20261025180000_add_manual_payment_methods_and_receipts', '', null, now(), 1)
             ON CONFLICT ("migration_name") DO NOTHING;
@@ -229,28 +265,43 @@ export async function ensureProductionSchema(log?: any) {
       }
 
       // Ensure default subscription plans are present (idempotent upsert)
-      await seedDefaultSubscriptionPlans();
+      await seedFn();
       log?.info?.('Default subscription plans ensured.');
+      schemaHealthStatus = 'ok';
+      return schemaHealthStatus;
     } catch (err: any) {
-      log?.warn?.({ err: err.message }, 'Notice during startup schema verification');
+      schemaHealthStatus = 'warn';
+      const errorCode = typeof err?.code === 'string' ? err.code : 'SCHEMA_VERIFY_ERROR';
+      const safeMessage = sanitizeSchemaErrorMessage(err);
+      if (log?.error) {
+        log.error(
+          { errorCode, message: safeMessage },
+          'Startup schema verification failed; /health schema indicator set to warn'
+        );
+      } else {
+        console.error(`Startup schema verification failed [${errorCode}]: ${safeMessage}`);
+      }
+      return schemaHealthStatus;
     }
   })();
 
-  return schemaEnsurePromise;
+  if (!deps?.force) {
+    schemaEnsurePromise = run;
+  }
+
+  return run;
 }
 
 export async function startServer() {
-  const app = await buildApp();
-  const port = parseInt(process.env.PORT || '3000', 10);
-  const host = process.env.HOST || '0.0.0.0';
-
   try {
-    await ensureProductionSchema(app.log);
+    const app = await buildApp();
+    const port = parseInt(process.env.PORT || '3000', 10);
+    const host = process.env.HOST || '0.0.0.0';
     const address = await app.listen({ port, host });
     app.log.info(`MikroTik Cards Backend running on ${address}`);
     return app;
   } catch (err) {
-    app.log.error(err, 'Failed to start Fastify server');
+    console.error('Failed to start Fastify server:', err instanceof Error ? err.message : err);
     process.exit(1);
   }
 }

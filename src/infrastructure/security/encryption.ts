@@ -13,15 +13,14 @@ export interface EncryptedData {
 }
 
 export function getMasterKey(): Buffer {
-  const keyHex = process.env['ENCRYPTION_MASTER_KEY'];
+  const keyHex = process.env['ENCRYPTION_MASTER_KEY']?.trim();
   if (!keyHex) {
     throw new Error('ENCRYPTION_MASTER_KEY is not defined in environment variables');
   }
-  const key = Buffer.from(keyHex, 'hex');
-  if (key.length !== 32) {
+  if (!/^[0-9a-fA-F]{64}$/.test(keyHex)) {
     throw new Error('ENCRYPTION_MASTER_KEY must be exactly 32 bytes (64 hex characters)');
   }
-  return key;
+  return Buffer.from(keyHex, 'hex');
 }
 
 export function encryptPassword(password: string): EncryptedData {

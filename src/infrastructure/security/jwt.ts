@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import jwt from 'jsonwebtoken';
+import { getJwtSecret } from '../config/env.js';
 
 export interface AuthTokenPayload {
   userId: string;
@@ -9,10 +10,7 @@ export interface AuthTokenPayload {
 
 const JWT_EXPIRES_IN = '24h';
 
-function getJwtSecret(): string {
-  const secret = process.env.JWT_SECRET || 'c8e6a10df3a8d9b4b0e5138241fbbfa0821c1743a6d962ef90ba3909e4d58a17';
-  return secret;
-}
+// Secret resolution delegated to central config (src/infrastructure/config/env.ts)
 
 /**
  * Signs a new JSON Web Token containing authenticated user context.
