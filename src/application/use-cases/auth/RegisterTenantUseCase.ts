@@ -100,8 +100,10 @@ export class RegisterTenantUseCase {
     const passwordHash = await hashPassword(input.password);
 
     // 5. Calculate configurable trial expiration from PlatformSettings (default 7 days)
-    const platformSettings = await this.prisma.platformSettings.findFirst().catch(() => null);
-    const trialDays = (platformSettings as any)?.defaultTrialDays ?? 7;
+    const platformSettings = await this.prisma.platformSettings
+      .findFirst({ select: { defaultTrialDays: true } })
+      .catch(() => null);
+    const trialDays = platformSettings?.defaultTrialDays ?? 7;
     const trialEndsAt = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000);
 
     // 6. Atomically provision Tenant and initial TENANT_ADMIN user

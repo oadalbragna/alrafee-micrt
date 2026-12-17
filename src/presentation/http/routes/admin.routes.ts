@@ -14,12 +14,26 @@ import {
   createSuperAdminSchema,
   createSubscriptionPlanSchema,
   updateSubscriptionPlanSchema,
+  updateExchangeRateSettingsSchema,
   reviewSubscriptionRequestSchema,
   createPaymentMethodSchema,
   updatePaymentMethodSchema,
 } from '../../validators/admin.validator.js';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import { defaultAuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
+import { IExchangeRateService } from '../../../application/interfaces/IExchangeRateService.js';
+import { defaultExchangeRateService } from '../../../infrastructure/services/ExchangeRateService.js';
+import {
+  createSubscriptionPlanSafe,
+  findFirstSubscriptionRequestSafe,
+  findManySubscriptionPlansSafe,
+  findManySubscriptionRequestsSafe,
+  findUniqueSubscriptionPlanSafe,
+  findUniqueSubscriptionRequestSafe,
+  SUBSCRIPTION_REQUEST_LEGACY_SELECT,
+  updateSubscriptionPlanSafe,
+  updateSubscriptionRequestSafe,
+} from '../../../infrastructure/database/usdtSchemaFallback.js';
 import { GenerateLicenseCodeUseCase } from '../../../application/use-cases/admin/GenerateLicenseCodeUseCase.js';
 import { ListTenantsUseCase } from '../../../application/use-cases/admin/ListTenantsUseCase.js';
 import { ListLicenseCodesUseCase } from '../../../application/use-cases/admin/ListLicenseCodesUseCase.js';
@@ -43,9 +57,15 @@ import { SendNotificationUseCase } from '../../../application/use-cases/notifica
 import { ConflictException } from '../../../domain/exceptions/ConflictException.js';
 import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
-export const adminRoutes: FastifyPluginAsync = async (
-  fastify: FastifyInstance
+export interface AdminRoutesOptions {
+  exchangeRateService?: IExchangeRateService | undefined;
+}
+
+export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (
+  fastify: FastifyInstance,
+  opts?: AdminRoutesOptions
 ): Promise<void> => {
+  const exchangeRateService = opts?.exchangeRateService ?? defaultExchangeRateService;
   // 1. Authenticate user JWT
   fastify.addHook('preHandler', authMiddleware);
 
@@ -526,6 +546,14 @@ export const adminRoutes: FastifyPluginAsync = async (
         data: body,
       });
 
+      if (
+        body.usdtRateMode !== undefined ||
+        body.usdtToSdgRate !== undefined ||
+        body.usdtMarginPercent !== undefined
+      ) {
+        exchangeRateService.clearCache();
+      }
+
       return reply.status(200).send({
         success: true,
         data: updated,
@@ -536,6 +564,90 @@ export const adminRoutes: FastifyPluginAsync = async (
         success: false,
         errorCode: 'UPDATE_SETTINGS_FAILED',
         errorMessage: prismaErrorHandler(err, 'فشل تحديث إعدادات المنصة'),
+      });
+    }
+  });
+
+  // 14b. GET /api/v1/admin/exchange-rate (Current USDT/SDG rate status & metadata)
+  fastify.get('/exchange-rate', async (request: any, reply) => {
+    try {
+      const forceRefresh = request.query?.refresh === 'true';
+      const status = await exchangeRateService.getCurrentRate({ forceRefresh });
+      return reply.status(200).send({
+        success: true,
+        data: {
+          mode: status.mode,
+          source: status.source,
+          marginPercent: status.marginPercent,
+          rate: status.rate,
+          computedRate: status.rate,
+          rawMedianPrice: status.rawMedianPrice,
+          updatedAt: status.updatedAt ? status.updatedAt.toISOString() : null,
+          stale: status.stale,
+          guardTriggered: status.guardTriggered,
+          lastError: status.lastError,
+        },
+      });
+    } catch (err: any) {
+      fastify.log.error(err, 'Failed to fetch exchange rate status');
+      return reply.status(500).send({
+        success: false,
+        errorCode: 'EXCHANGE_RATE_STATUS_FAILED',
+        errorMessage: 'فشل جلب حالة سعر الصرف',
+      });
+    }
+  });
+
+  // 14c. PATCH /api/v1/admin/exchange-rate (Set mode AUTO|MANUAL, manual rate override, or margin %)
+  fastify.patch('/exchange-rate', async (request: any, reply) => {
+    const parseResult = updateExchangeRateSettingsSchema.safeParse(request.body || {});
+    if (!parseResult.success) {
+      return reply.status(400).send({
+        success: false,
+        errorCode: 'VALIDATION_ERROR',
+        errorMessage: 'بيانات إعدادات سعر الصرف غير صالحة',
+        details: parseResult.error.flatten().fieldErrors,
+      });
+    }
+
+    try {
+      const { userId } = request.user!;
+      const updated = await updatePlatformSettingsUseCase.execute({
+        adminUserId: userId,
+        data: parseResult.data,
+      });
+
+      exchangeRateService.clearCache();
+      const status = await exchangeRateService.getCurrentRate();
+
+      return reply.status(200).send({
+        success: true,
+        data: {
+          mode: status.mode,
+          source: status.source,
+          marginPercent: status.marginPercent,
+          rate: status.rate,
+          computedRate: status.rate,
+          rawMedianPrice: status.rawMedianPrice,
+          updatedAt: status.updatedAt ? status.updatedAt.toISOString() : null,
+          stale: status.stale,
+          guardTriggered: status.guardTriggered,
+          lastError: status.lastError,
+          settings: {
+            usdtRateMode: updated.usdtRateMode,
+            usdtToSdgRate: updated.usdtToSdgRate,
+            usdtMarginPercent: updated.usdtMarginPercent,
+            usdtRateSource: updated.usdtRateSource,
+            usdtRateUpdatedAt: updated.usdtRateUpdatedAt,
+          },
+        },
+        message: 'تم تحديث إعدادات سعر الصرف بنجاح',
+      });
+    } catch (err: any) {
+      return reply.status(400).send({
+        success: false,
+        errorCode: 'UPDATE_EXCHANGE_RATE_FAILED',
+        errorMessage: prismaErrorHandler(err, 'فشل تحديث إعدادات سعر الصرف'),
       });
     }
   });
@@ -569,17 +681,20 @@ export const adminRoutes: FastifyPluginAsync = async (
   // --------------------------------------------------------------------------
   // 16. SUBSCRIPTION PLANS MANAGEMENT (Super Admin)
   // --------------------------------------------------------------------------
+  const serializeAdminPlan = (p: any) => ({
+    ...p,
+    price: Number(p.price),
+    priceUsdt: p.priceUsdt !== undefined && p.priceUsdt !== null ? Number(p.priceUsdt) : null,
+  });
+
   fastify.get('/subscription-plans', async (_request, reply) => {
     try {
-      const plans = await prisma.subscriptionPlan.findMany({
+      const plans = await findManySubscriptionPlansSafe(prisma, {
         orderBy: { durationDays: 'asc' },
       });
       return reply.status(200).send({
         success: true,
-        data: plans.map((p) => ({
-          ...p,
-          price: Number(p.price),
-        })),
+        data: plans.map(serializeAdminPlan),
       });
     } catch (err: any) {
       fastify.log.error(err, 'Failed to fetch subscription plans');
@@ -605,16 +720,15 @@ export const adminRoutes: FastifyPluginAsync = async (
     try {
       const { userId } = request.user!;
       const d = parseResult.data;
-      const created = await prisma.subscriptionPlan.create({
-        data: {
-          name: d.name,
-          durationDays: d.durationDays,
-          price: d.price,
-          currency: d.currency,
-          description: d.description ?? null,
-          maxRoutersLimit: d.maxRoutersLimit,
-          isActive: d.isActive,
-        },
+      const created = await createSubscriptionPlanSafe(prisma, {
+        name: d.name,
+        durationDays: d.durationDays,
+        price: d.price,
+        ...(d.priceUsdt !== undefined ? { priceUsdt: d.priceUsdt } : {}),
+        currency: d.currency,
+        description: d.description ?? null,
+        maxRoutersLimit: d.maxRoutersLimit,
+        isActive: d.isActive,
       });
 
       await defaultAuditLogger.log(
@@ -629,10 +743,7 @@ export const adminRoutes: FastifyPluginAsync = async (
 
       return reply.status(201).send({
         success: true,
-        data: {
-          ...created,
-          price: Number(created.price),
-        },
+        data: serializeAdminPlan(created),
         message: 'تم إنشاء باقة الاشتراك بنجاح',
       });
     } catch (err: any) {
@@ -664,15 +775,13 @@ export const adminRoutes: FastifyPluginAsync = async (
       if (d.name !== undefined) dataToUpdate.name = d.name;
       if (d.durationDays !== undefined) dataToUpdate.durationDays = d.durationDays;
       if (d.price !== undefined) dataToUpdate.price = d.price;
+      if (d.priceUsdt !== undefined) dataToUpdate.priceUsdt = d.priceUsdt;
       if (d.currency !== undefined) dataToUpdate.currency = d.currency;
       if (d.description !== undefined) dataToUpdate.description = d.description;
       if (d.maxRoutersLimit !== undefined) dataToUpdate.maxRoutersLimit = d.maxRoutersLimit;
       if (d.isActive !== undefined) dataToUpdate.isActive = d.isActive;
 
-      const updated = await prisma.subscriptionPlan.update({
-        where: { id },
-        data: dataToUpdate,
-      });
+      const updated = await updateSubscriptionPlanSafe(prisma, id, dataToUpdate);
 
       await defaultAuditLogger.log(
         request.user!.tenantId,
@@ -686,10 +795,7 @@ export const adminRoutes: FastifyPluginAsync = async (
 
       return reply.status(200).send({
         success: true,
-        data: {
-          ...updated,
-          price: Number(updated.price),
-        },
+        data: serializeAdminPlan(updated),
         message: 'تم تحديث باقة الاشتراك بنجاح',
       });
     } catch (err: any) {
@@ -706,9 +812,7 @@ export const adminRoutes: FastifyPluginAsync = async (
     const { id } = request.params;
     try {
       const { userId } = request.user!;
-      const plan = await prisma.subscriptionPlan.findUnique({
-        where: { id },
-      });
+      const plan = await findUniqueSubscriptionPlanSafe(prisma, id);
 
       if (!plan) {
         return reply.status(404).send({
@@ -718,10 +822,7 @@ export const adminRoutes: FastifyPluginAsync = async (
         });
       }
 
-      const updated = await prisma.subscriptionPlan.update({
-        where: { id },
-        data: { isActive: !plan.isActive },
-      });
+      const updated = await updateSubscriptionPlanSafe(prisma, id, { isActive: !plan.isActive });
 
       await defaultAuditLogger.log(
         request.user!.tenantId,
@@ -735,10 +836,7 @@ export const adminRoutes: FastifyPluginAsync = async (
 
       return reply.status(200).send({
         success: true,
-        data: {
-          ...updated,
-          price: Number(updated.price),
-        },
+        data: serializeAdminPlan(updated),
         message: `تم ${updated.isActive ? 'تفعيل' : 'تعطيل'} باقة الاشتراك بنجاح`,
       });
     } catch (err: any) {
@@ -755,9 +853,7 @@ export const adminRoutes: FastifyPluginAsync = async (
     const { id } = request.params;
     try {
       const { userId } = request.user!;
-      const plan = await prisma.subscriptionPlan.findUnique({
-        where: { id },
-      });
+      const plan = await findUniqueSubscriptionPlanSafe(prisma, id);
 
       if (!plan) {
         return reply.status(404).send({
@@ -774,10 +870,7 @@ export const adminRoutes: FastifyPluginAsync = async (
 
       if (linkedRequestsCount > 0) {
         // Non-destructive safe handling: Deactivate plan instead of deleting historical records
-        const updated = await prisma.subscriptionPlan.update({
-          where: { id },
-          data: { isActive: false },
-        });
+        const updated = await updateSubscriptionPlanSafe(prisma, id, { isActive: false });
 
         await defaultAuditLogger.log(
           request.user!.tenantId,
@@ -791,10 +884,7 @@ export const adminRoutes: FastifyPluginAsync = async (
 
         return reply.status(200).send({
           success: true,
-          data: {
-            ...updated,
-            price: Number(updated.price),
-          },
+          data: serializeAdminPlan(updated),
           deactivated: true,
           message: `تم تعطيل باقة الاشتراك بنجاح لحماية سجلات (${linkedRequestsCount}) طلبات اشتراك سابقة تابعة للمستأجرين.`,
         });
@@ -836,17 +926,14 @@ export const adminRoutes: FastifyPluginAsync = async (
   fastify.get('/subscription-requests', async (request: any, reply) => {
     try {
       const { status } = request.query || {};
-      const requests = await prisma.subscriptionRequest.findMany({
+      const requests = await findManySubscriptionRequestsSafe(prisma, {
         where: status ? { status } : {},
-        include: {
-          tenant: { select: { id: true, name: true, slug: true, contactEmail: true, contactPhone: true } },
-          user: { select: { id: true, username: true, fullName: true, email: true } },
-          plan: true,
-          paymentMethod: true,
-        },
         orderBy: { createdAt: 'desc' },
+        includeTenant: true,
+        includeUser: true,
       });
 
+      const nowMs = Date.now();
       return reply.status(200).send({
         success: true,
         data: requests.map((r) => ({
@@ -870,6 +957,16 @@ export const adminRoutes: FastifyPluginAsync = async (
             price: Number(r.priceSnapshot),
             currency: r.currencySnapshot,
           },
+          paidCurrency: r.paidCurrency ?? null,
+          basePriceUsdt: r.basePriceUsdt != null ? Number(r.basePriceUsdt) : null,
+          exchangeRateSnapshot:
+            r.exchangeRateSnapshot != null ? Number(r.exchangeRateSnapshot) : null,
+          snapshotExpiresAt: r.snapshotExpiresAt
+            ? new Date(r.snapshotExpiresAt).toISOString()
+            : null,
+          snapshotExpired: r.snapshotExpiresAt
+            ? nowMs > new Date(r.snapshotExpiresAt).getTime()
+            : false,
           senderName: r.senderName,
           referenceNumber: r.referenceNumber,
           receiptUrl: r.receiptUrl,
@@ -879,12 +976,16 @@ export const adminRoutes: FastifyPluginAsync = async (
                 providerName: r.paymentMethod.providerName,
                 accountName: r.paymentMethod.accountName,
                 accountNumber: r.paymentMethod.accountNumber,
+                currency: r.paymentMethod.currency,
+                ...(r.paymentMethod.currency === 'USDT'
+                  ? { walletNetwork: r.paymentMethod.beneficiaryName ?? null }
+                  : {}),
               }
             : null,
           notes: r.notes,
           reviewNotes: r.reviewNotes,
-          reviewedAt: r.reviewedAt?.toISOString() ?? null,
-          createdAt: r.createdAt.toISOString(),
+          reviewedAt: r.reviewedAt ? new Date(r.reviewedAt).toISOString() : null,
+          createdAt: new Date(r.createdAt).toISOString(),
         })),
       });
     } catch (err: any) {
@@ -910,9 +1011,9 @@ export const adminRoutes: FastifyPluginAsync = async (
 
     try {
       const { userId } = request.user!;
-      const subRequest = await prisma.subscriptionRequest.findUnique({
-        where: { id },
-        include: { tenant: true, plan: true },
+      const subRequest = await findUniqueSubscriptionRequestSafe(prisma, id, {
+        includeTenant: true,
+        includePlan: true,
       });
 
       if (!subRequest) {
@@ -933,12 +1034,10 @@ export const adminRoutes: FastifyPluginAsync = async (
 
       // Anti-fraud: ensure reference number isn't duplicated across other approved requests
       if (subRequest.referenceNumber && subRequest.referenceNumber.trim().length > 0) {
-        const otherApproved = await prisma.subscriptionRequest.findFirst({
-          where: {
-            id: { not: subRequest.id },
-            referenceNumber: subRequest.referenceNumber.trim(),
-            status: 'APPROVED',
-          },
+        const otherApproved = await findFirstSubscriptionRequestSafe(prisma, {
+          id: { not: subRequest.id },
+          referenceNumber: subRequest.referenceNumber.trim(),
+          status: 'APPROVED',
         });
         if (otherApproved) {
           return reply.status(400).send({
@@ -975,6 +1074,7 @@ export const adminRoutes: FastifyPluginAsync = async (
             reviewedAt: now,
             reviewNotes: parseResult.data?.reviewNotes ?? 'تم تأكيد السداد وتفعيل الباقة بنجاح',
           },
+          select: SUBSCRIPTION_REQUEST_LEGACY_SELECT,
         }),
         prisma.tenant.update({
           where: { id: tenant.id },
@@ -1034,9 +1134,8 @@ export const adminRoutes: FastifyPluginAsync = async (
 
     try {
       const { userId } = request.user!;
-      const subRequest = await prisma.subscriptionRequest.findUnique({
-        where: { id },
-        include: { tenant: true },
+      const subRequest = await findUniqueSubscriptionRequestSafe(prisma, id, {
+        includeTenant: true,
       });
 
       if (!subRequest) {
@@ -1056,14 +1155,11 @@ export const adminRoutes: FastifyPluginAsync = async (
       }
 
       const now = new Date();
-      const updated = await prisma.subscriptionRequest.update({
-        where: { id: subRequest.id },
-        data: {
-          status: 'REJECTED',
-          reviewedByUserId: userId,
-          reviewedAt: now,
-          reviewNotes: parseResult.data?.reviewNotes ?? 'تم رفض الطلب لعدم اكتمال بيانات الدفع أو التحقق',
-        },
+      const updated = await updateSubscriptionRequestSafe(prisma, subRequest.id, {
+        status: 'REJECTED',
+        reviewedByUserId: userId,
+        reviewedAt: now,
+        reviewNotes: parseResult.data?.reviewNotes ?? 'تم رفض الطلب لعدم اكتمال بيانات الدفع أو التحقق',
       });
 
       await defaultAuditLogger.log(
@@ -1098,6 +1194,21 @@ export const adminRoutes: FastifyPluginAsync = async (
   // --------------------------------------------------------------------------
   // 18. MANUAL PAYMENT METHODS MANAGEMENT (Super Admin)
   // --------------------------------------------------------------------------
+  const serializeAdminPaymentMethod = (m: any) => ({
+    id: m.id,
+    providerName: m.providerName,
+    accountName: m.accountName,
+    accountNumber: m.accountNumber,
+    beneficiaryName: m.beneficiaryName,
+    ...(m.currency === 'USDT' ? { walletNetwork: m.beneficiaryName ?? null } : {}),
+    instructions: m.instructions,
+    currency: m.currency,
+    isActive: m.isActive,
+    displayOrder: m.displayOrder,
+    createdAt: m.createdAt.toISOString(),
+    updatedAt: m.updatedAt.toISOString(),
+  });
+
   fastify.get('/payment-methods', async (_request, reply) => {
     try {
       const methods = await prisma.manualPaymentMethod.findMany({
@@ -1106,19 +1217,7 @@ export const adminRoutes: FastifyPluginAsync = async (
 
       return reply.status(200).send({
         success: true,
-        data: methods.map((m) => ({
-          id: m.id,
-          providerName: m.providerName,
-          accountName: m.accountName,
-          accountNumber: m.accountNumber,
-          beneficiaryName: m.beneficiaryName,
-          instructions: m.instructions,
-          currency: m.currency,
-          isActive: m.isActive,
-          displayOrder: m.displayOrder,
-          createdAt: m.createdAt.toISOString(),
-          updatedAt: m.updatedAt.toISOString(),
-        })),
+        data: methods.map(serializeAdminPaymentMethod),
       });
     } catch (err: any) {
       fastify.log.error(err, 'Failed to list payment methods for admin');
@@ -1153,7 +1252,7 @@ export const adminRoutes: FastifyPluginAsync = async (
           providerName: d.providerName,
           accountName: d.accountName,
           accountNumber: d.accountNumber,
-          beneficiaryName: d.beneficiaryName ?? (d as any).iban ?? null,
+          beneficiaryName: d.beneficiaryName ?? d.iban ?? d.walletNetwork ?? null,
           instructions: d.instructions ?? null,
           currency: d.currency ?? 'SDG',
           isActive: d.isActive ?? true,
@@ -1173,7 +1272,7 @@ export const adminRoutes: FastifyPluginAsync = async (
 
       return reply.status(201).send({
         success: true,
-        data: created,
+        data: serializeAdminPaymentMethod(created),
         message: 'تمت إضافة وسيلة الدفع بنجاح',
       });
     } catch (err: any) {
@@ -1210,13 +1309,20 @@ export const adminRoutes: FastifyPluginAsync = async (
       }
 
       const d = parseResult.data;
+      const resolvedBeneficiaryName =
+        d.beneficiaryName !== undefined
+          ? d.beneficiaryName
+          : d.iban !== undefined
+            ? d.iban
+            : d.walletNetwork;
+
       const updated = await prisma.manualPaymentMethod.update({
         where: { id },
         data: {
           ...(d.providerName !== undefined ? { providerName: d.providerName } : {}),
           ...(d.accountName !== undefined ? { accountName: d.accountName } : {}),
           ...(d.accountNumber !== undefined ? { accountNumber: d.accountNumber } : {}),
-          ...(d.beneficiaryName !== undefined ? { beneficiaryName: d.beneficiaryName } : {}),
+          ...(resolvedBeneficiaryName !== undefined ? { beneficiaryName: resolvedBeneficiaryName } : {}),
           ...(d.instructions !== undefined ? { instructions: d.instructions } : {}),
           ...(d.currency !== undefined ? { currency: d.currency } : {}),
           ...(d.isActive !== undefined ? { isActive: d.isActive } : {}),
@@ -1236,7 +1342,7 @@ export const adminRoutes: FastifyPluginAsync = async (
 
       return reply.status(200).send({
         success: true,
-        data: updated,
+        data: serializeAdminPaymentMethod(updated),
         message: 'تم تحديث وسيلة الدفع بنجاح',
       });
     } catch (err: any) {

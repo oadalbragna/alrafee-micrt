@@ -6,6 +6,7 @@
 
 import { PrismaClient } from '@prisma/client/wasm.js';
 import { prisma as defaultPrisma } from '../../../infrastructure/database/prisma.js';
+import { findFirstPlatformSettingsSafe } from '../../../infrastructure/database/usdtSchemaFallback.js';
 
 export interface PublicUpdateConfig {
   latestVersionCode: number;
@@ -63,22 +64,7 @@ export class GetPublicSettingsUseCase {
 
   async execute(): Promise<PublicSettingsOutput> {
     let settings: any = null;
-    try {
-      settings = await this.prisma.platformSettings.findFirst();
-    } catch (_err) {
-      // Fallback if column does not exist yet in database
-      settings = await (this.prisma.platformSettings as any).findFirst({
-        select: {
-          id: true,
-          supportEmail: true,
-          whatsappNumbers: true,
-          primaryColorHex: true,
-          accentColorHex: true,
-          appName: true,
-          updatedAt: true,
-        },
-      });
-    }
+    settings = await findFirstPlatformSettingsSafe(this.prisma);
 
     if (!settings) {
       try {

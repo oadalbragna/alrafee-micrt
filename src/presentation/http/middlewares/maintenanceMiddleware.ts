@@ -8,6 +8,7 @@ import { FastifyRequest, FastifyReply } from 'fastify';
 import jwt from 'jsonwebtoken';
 import { getJwtSecret } from '../../../infrastructure/config/env.js';
 import { prisma as defaultPrisma } from '../../../infrastructure/database/prisma.js';
+import { findFirstPlatformSettingsSafe } from '../../../infrastructure/database/usdtSchemaFallback.js';
 import {
   DEFAULT_MAINTENANCE_CONFIG,
   PublicMaintenanceConfig,
@@ -38,7 +39,7 @@ export async function getMaintenanceConfig(prisma = defaultPrisma): Promise<Publ
   }
 
   try {
-    const settings = await (prisma.platformSettings as any).findFirst();
+    const settings = await findFirstPlatformSettingsSafe(prisma);
     const rawMaintenance = settings?.maintenance;
 
     const config: PublicMaintenanceConfig = {

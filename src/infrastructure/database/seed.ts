@@ -230,7 +230,7 @@ export async function seedDefaultTenant(db?: SeedDbClient): Promise<string> {
 }
 
 export async function seedPlatformSettings(db: SeedDbClient = prisma): Promise<void> {
-  const existing = await db.platformSettings.findFirst();
+  const existing = await db.platformSettings.findFirst({ select: { id: true } });
   if (!existing) {
     await db.platformSettings.create({
       data: {
@@ -242,6 +242,7 @@ export async function seedPlatformSettings(db: SeedDbClient = prisma): Promise<v
         appName: 'Jalsah',
         defaultTrialDays: 7,
       },
+      select: { id: true },
     });
     console.log('[Seed] Created default platform settings.');
   }
@@ -296,6 +297,7 @@ export async function seedDefaultSubscriptionPlans(prismaClient: any = prisma): 
       where: { id: plan.id },
       update: {},
       create: plan,
+      select: { id: true },
     });
   }
   console.log('[Seed] Default subscription plans ensured (idempotent upsert).');

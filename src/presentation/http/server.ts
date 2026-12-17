@@ -20,8 +20,13 @@ import { settingsRoutes } from './routes/settings.routes.js';
 import { notificationRoutes } from './routes/notification.routes.js';
 import { legalRoutes } from './routes/legal.routes.js';
 import { maintenanceMiddleware } from './middlewares/maintenanceMiddleware.js';
+import { IExchangeRateService } from '../../application/interfaces/IExchangeRateService.js';
 
-export async function buildApp() {
+export interface BuildAppOptions {
+  exchangeRateService?: IExchangeRateService | undefined;
+}
+
+export async function buildApp(options: BuildAppOptions = {}) {
   const app = Fastify({
     logger: {
       level: process.env['LOG_LEVEL'] || 'info',
@@ -73,10 +78,16 @@ export async function buildApp() {
   await app.register(notificationRoutes, { prefix: '/api/v1/notifications' });
 
   // API v1 Super Admin Routes (Super Admin Protected)
-  await app.register(adminRoutes, { prefix: '/api/v1/admin' });
+  await app.register(adminRoutes, {
+    prefix: '/api/v1/admin',
+    ...(options.exchangeRateService ? { exchangeRateService: options.exchangeRateService } : {}),
+  });
 
   // API v1 Subscription & Licensing Routes
-  await app.register(subscriptionRoutes, { prefix: '/api/v1/subscription' });
+  await app.register(subscriptionRoutes, {
+    prefix: '/api/v1/subscription',
+    ...(options.exchangeRateService ? { exchangeRateService: options.exchangeRateService } : {}),
+  });
 
   // API v1 User & Staff Management Routes (Role Protected)
   await app.register(userRoutes, { prefix: '/api/v1/users' });
