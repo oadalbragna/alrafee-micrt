@@ -172,6 +172,8 @@ model User {
   passwordHash    String       // Argon2id / bcrypt
   fullName        String       // اسم الموظف
   phone           String?
+  phoneE164       String?
+  phoneVerifiedAt DateTime?
   avatarUrl       String?      // رابط أو مسار صورة الملف الشخصي
   role            UserRole     @default(OPERATOR)
   status          UserStatus   @default(ACTIVE)
@@ -189,11 +191,13 @@ model User {
   notificationReads NotificationRead[]
   trustedDevices    TrustedDevice[]
   loginOtps         LoginOtp[]
+  phoneVerificationOtps PhoneVerificationOtp[]
   subscriptionRequests SubscriptionRequest[]
 
   @@unique([tenantId, username])
   @@unique([tenantId, email])
   @@index([tenantId, role])
+  @@index([phoneE164])
   @@map("users")
 }
 
@@ -524,15 +528,19 @@ model LicenseCode {
 // ----------------------------------------------------------------------------
 
 model PasswordResetOtp {
-  id        String   @id @default(uuid())
-  userId    String
-  otpHash   String   // Hash only (bcrypt or sha256)
-  expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  id          String    @id @default(uuid())
+  userId      String
+  otpHash     String    // Hash only (HMAC-SHA256+salt or legacy bcrypt)
+  salt        String?
+  channel     String?
+  attempts    Int?      @default(0)
+  lockedUntil DateTime?
+  expiresAt   DateTime
+  used        Boolean   @default(false)
+  createdAt   DateTime  @default(now())
 
   // العلاقات
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, used, expiresAt])
   @@map("password_reset_otps")
@@ -619,15 +627,19 @@ model TrustedDevice {
 }
 
 model LoginOtp {
-  id        String   @id @default(uuid())
-  userId    String
-  otpHash   String   // Hash only (bcrypt)
-  expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  id          String    @id @default(uuid())
+  userId      String
+  otpHash     String    // Hash only (HMAC-SHA256+salt or legacy bcrypt)
+  salt        String?
+  channel     String?
+  attempts    Int?      @default(0)
+  lockedUntil DateTime?
+  expiresAt   DateTime
+  used        Boolean   @default(false)
+  createdAt   DateTime  @default(now())
 
   // العلاقات
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, used, expiresAt])
   @@map("login_otps")
@@ -709,4 +721,54 @@ model SubscriptionRequest {
   @@index([status])
   @@index([referenceNumber])
   @@map("subscription_requests")
+}
+
+// ----------------------------------------------------------------------------
+// 14. OTP HARDENING, PHONE VERIFICATION & DAILY QUOTAS
+// ----------------------------------------------------------------------------
+
+model PhoneVerificationOtp {
+  id          String    @id @default(uuid())
+  userId      String
+  phoneE164   String
+  otpHash     String
+  salt        String?
+  channel     String?
+  attempts    Int?      @default(0)
+  lockedUntil DateTime?
+  expiresAt   DateTime
+  used        Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, used, expiresAt])
+  @@map("phone_verification_otps")
+}
+
+model OtpEvent {
+  id        String   @id @default(uuid())
+  userId    String?
+  phoneE164 String?
+  ip        String
+  purpose   String   // REGISTER | PHONE_VERIFY | LOGIN_DEVICE | PASSWORD_RESET
+  channel   String   // EMAIL | WHATSAPP | SYSTEM
+  outcome   String   // SENT | FAILED | VERIFIED | BAD_CODE | LOCKED | RATE_LIMITED
+  createdAt DateTime @default(now())
+
+  @@index([ip, createdAt])
+  @@index([userId, createdAt])
+  @@index([phoneE164, createdAt])
+  @@index([purpose, outcome, createdAt])
+  @@map("otp_events")
+}
+
+model OtpDailyQuota {
+  day       String
+  channel   String
+  count     Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@id([day, channel])
+  @@map("otp_daily_quotas")
 }
