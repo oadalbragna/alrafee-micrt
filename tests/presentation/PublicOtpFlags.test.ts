@@ -118,7 +118,6 @@ describe('Public OTP Feature Flags (GET /api/v1/settings/public)', () => {
     assert.ok(!raw.includes('6b26b286dff48191ff052a23'));
     assert.ok(!raw.includes('DUMMY_PEPPER_MUST_NOT_LEAK'));
     assert.ok(!raw.includes('DUMMY_SMTP_PASS_MUST_NOT_LEAK'));
-    assert.ok(!raw.includes('MSG91'));
     assert.ok(!raw.includes('authkey'));
     assert.ok(!raw.includes('template'));
     assert.ok(!raw.includes('OTP_SMS_DAILY_LIMIT'));
@@ -136,8 +135,13 @@ describe('Public OTP Feature Flags (GET /api/v1/settings/public)', () => {
       'maintenance',
       'phoneRequiredOnRegister',
       'smsOtpEnabled',
+      'otpChannelMode',
+      'msg91Widget',
     ].sort();
     assert.deepStrictEqual(Object.keys(body.data).sort(), expectedKeys);
+    assert.strictEqual(body.data.msg91Widget.enabled, false);
+    assert.strictEqual(body.data.msg91Widget.widgetId, null);
+    assert.strictEqual(body.data.msg91Widget.tokenAuth, null);
   });
 
   it('3. preserves backward-compatible fields for older app versions', async () => {

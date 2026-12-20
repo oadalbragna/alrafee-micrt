@@ -15,6 +15,7 @@ import {
   deleteAccountSchema,
   sendPhoneOtpSchema,
   verifyPhoneOtpSchema,
+  verifyWidgetTokenSchema,
 } from '../../validators/auth.validator.js';
 import { registerSchema } from '../../validators/register.validator.js';
 import { LoginUseCase } from '../../../application/use-cases/auth/LoginUseCase.js';
@@ -23,8 +24,13 @@ import { RegisterTenantUseCase } from '../../../application/use-cases/auth/Regis
 import { RequestPasswordResetUseCase } from '../../../application/use-cases/auth/RequestPasswordResetUseCase.js';
 import { ResetPasswordWithOtpUseCase } from '../../../application/use-cases/auth/ResetPasswordWithOtpUseCase.js';
 import { DeleteOwnAccountUseCase, ForbiddenAccountDeletionException } from '../../../application/use-cases/auth/DeleteOwnAccountUseCase.js';
-import { OTP_CHANNELS } from '../../../application/interfaces/IOtpProvider.js';
+import { OTP_CHANNELS, OTP_DELIVERY_MODES } from '../../../application/interfaces/IOtpProvider.js';
 import { OtpService } from '../../../application/services/OtpService.js';
+import {
+  defaultMsg91WidgetVerifier,
+  type IMsg91WidgetVerifier,
+} from '../../../infrastructure/otp/Msg91WidgetVerifier.js';
+import { resolveEffectiveOtpDeliveryMode } from '../../../application/use-cases/settings/GetPublicSettingsUseCase.js';
 import { PrismaUserRepository } from '../../../infrastructure/database/repositories/PrismaUserRepository.js';
 import { AuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
 import { InvalidCredentialsException } from '../../../domain/exceptions/InvalidCredentialsException.js';
@@ -52,6 +58,7 @@ import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export interface AuthRoutesOptions {
   otpService?: OtpService | undefined;
+  msg91WidgetVerifier?: IMsg91WidgetVerifier | undefined;
 }
 
 function trySendOtpError(err: any, reply: FastifyReply): boolean {
@@ -120,11 +127,22 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
   const userRepository = new PrismaUserRepository();
   const auditLogger = new AuditLogger();
   const otpService = options.otpService ?? new OtpService(prisma);
+  const msg91WidgetVerifier = options.msg91WidgetVerifier ?? defaultMsg91WidgetVerifier;
   const loginUseCase = new LoginUseCase(userRepository, auditLogger, prisma, undefined, otpService);
-  const verifyDeviceOtpUseCase = new VerifyDeviceOtpUseCase(prisma, auditLogger, otpService);
+  const verifyDeviceOtpUseCase = new VerifyDeviceOtpUseCase(
+    prisma,
+    auditLogger,
+    otpService,
+    msg91WidgetVerifier
+  );
   const registerTenantUseCase = new RegisterTenantUseCase(prisma, auditLogger);
   const requestPasswordResetUseCase = new RequestPasswordResetUseCase(prisma, undefined, otpService);
-  const resetPasswordWithOtpUseCase = new ResetPasswordWithOtpUseCase(prisma, auditLogger, otpService);
+  const resetPasswordWithOtpUseCase = new ResetPasswordWithOtpUseCase(
+    prisma,
+    auditLogger,
+    otpService,
+    msg91WidgetVerifier
+  );
   const deleteOwnAccountUseCase = new DeleteOwnAccountUseCase(prisma, auditLogger);
 
   // --------------------------------------------------------------------------
@@ -336,6 +354,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
       const result = await resetPasswordWithOtpUseCase.execute({
         email: parseResult.data.email,
         otpCode: parseResult.data.otpCode,
+        widgetAccessToken: parseResult.data.widgetAccessToken,
         newPassword: parseResult.data.newPassword,
         ip: request.ip,
       });
@@ -378,6 +397,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
       const result = await verifyDeviceOtpUseCase.execute({
         tempToken: parseResult.data.tempToken,
         otpCode: parseResult.data.otpCode,
+        widgetAccessToken: parseResult.data.widgetAccessToken,
         deviceFingerprint: parseResult.data.deviceFingerprint,
         deviceLabel: parseResult.data.deviceLabel,
         ip: request.ip,
@@ -451,6 +471,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         });
       }
 
+      const effectiveMode = await resolveEffectiveOtpDeliveryMode(prisma);
       const otpResult = await otpService.issueAndSendOtp({
         userId: user.id,
         purpose: 'LOGIN_DEVICE',
@@ -458,6 +479,10 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         phoneE164: user.phoneE164 ?? null,
         phoneVerifiedAt: user.phoneVerifiedAt ?? null,
         ip: request.ip || 'unknown',
+        preferredMode:
+          effectiveMode === OTP_DELIVERY_MODES.EMAIL || effectiveMode === OTP_DELIVERY_MODES.SMS
+            ? effectiveMode
+            : undefined,
       });
 
       return reply.status(200).send({
@@ -518,6 +543,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         throw new InvalidPhoneException();
       }
 
+      const effectiveMode = await resolveEffectiveOtpDeliveryMode(prisma);
       const otpResult = await otpService.issueAndSendOtp({
         userId: user.id,
         purpose: 'PHONE_VERIFY',
@@ -526,6 +552,10 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         phoneVerifiedAt: null,
         ip: request.ip || 'unknown',
         locale: parseResult.data.locale,
+        preferredMode:
+          effectiveMode === OTP_DELIVERY_MODES.EMAIL || effectiveMode === OTP_DELIVERY_MODES.SMS
+            ? effectiveMode
+            : undefined,
       });
 
       return reply.status(200).send({
@@ -581,15 +611,72 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         }
       }
 
-      const verifyResult = await otpService.verifyOtp({
-        userId,
-        phoneE164: normalizedPhone,
-        purpose: 'PHONE_VERIFY',
-        code: parseResult.data.otpCode,
-        ip: request.ip || 'unknown',
-      });
+      let verifiedPhone: string | null = normalizedPhone;
+      const widgetToken = parseResult.data.widgetAccessToken?.trim();
 
-      const verifiedPhone = verifyResult.phoneE164 || normalizedPhone;
+      if (widgetToken) {
+        await otpService.enforceIpVerifyLimit(
+          request.ip || 'unknown',
+          'PHONE_VERIFY',
+          userId,
+          normalizedPhone
+        );
+
+        const widgetResult = await msg91WidgetVerifier.verifyAccessToken(widgetToken);
+        if (!widgetResult.ok) {
+          await otpService.recordEvent({
+            userId,
+            phoneE164: normalizedPhone,
+            ip: request.ip || 'unknown',
+            purpose: 'PHONE_VERIFY',
+            channel: OTP_CHANNELS.MSG91_WIDGET,
+            outcome: 'BAD_CODE',
+            errorCode: widgetResult.error ?? 'MSG91_WIDGET_FAILED',
+          });
+          throw new InvalidOtpException('رمز التحقق غير صحيح أو منتهي الصلاحية');
+        }
+
+        if (
+          normalizedPhone &&
+          widgetResult.normalizedPhoneE164 &&
+          normalizedPhone !== widgetResult.normalizedPhoneE164
+        ) {
+          await otpService.recordEvent({
+            userId,
+            phoneE164: normalizedPhone,
+            ip: request.ip || 'unknown',
+            purpose: 'PHONE_VERIFY',
+            channel: OTP_CHANNELS.MSG91_WIDGET,
+            outcome: 'BAD_CODE',
+            errorCode: 'IDENTIFIER_MISMATCH',
+          });
+          throw new InvalidOtpException('رقم الهاتف الموثّق لا يطابق الرقم المطلوب');
+        }
+
+        verifiedPhone = widgetResult.normalizedPhoneE164 ?? normalizedPhone;
+        if (!verifiedPhone) {
+          throw new InvalidPhoneException();
+        }
+
+        await otpService.recordEvent({
+          userId,
+          phoneE164: verifiedPhone,
+          ip: request.ip || 'unknown',
+          purpose: 'PHONE_VERIFY',
+          channel: OTP_CHANNELS.MSG91_WIDGET,
+          outcome: 'VERIFIED',
+        });
+      } else {
+        const verifyResult = await otpService.verifyOtp({
+          userId,
+          phoneE164: normalizedPhone,
+          purpose: 'PHONE_VERIFY',
+          code: parseResult.data.otpCode!,
+          ip: request.ip || 'unknown',
+        });
+        verifiedPhone = verifyResult.phoneE164 || normalizedPhone;
+      }
+
       const phoneVerifiedAt = new Date();
 
       await updateUserPhoneWithFallback(prisma, userId, {
@@ -626,6 +713,73 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         success: false,
         errorCode: 'INTERNAL_ERROR',
         errorMessage: 'حدث خطأ أثناء توثيق رقم الهاتف',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/v1/auth/otp/verify-widget-token
+  // Server-side verification of MSG91 OTP Widget JWT access-token
+  // --------------------------------------------------------------------------
+  fastify.post('/otp/verify-widget-token', async (request, reply) => {
+    const parseResult = verifyWidgetTokenSchema.safeParse(request.body ?? {});
+    if (!parseResult.success) {
+      return reply.status(400).send({
+        success: false,
+        errorCode: 'VALIDATION_ERROR',
+        errorMessage: 'رمز تحقق MSG91 مطلوب وصالح',
+        details: parseResult.error.flatten().fieldErrors,
+      });
+    }
+
+    try {
+      const purpose = parseResult.data.purpose ?? 'PHONE_VERIFY';
+      const clientIp = request.ip || 'unknown';
+
+      await otpService.enforceIpVerifyLimit(clientIp, purpose, null, null);
+      const result = await msg91WidgetVerifier.verifyAccessToken(parseResult.data.accessToken);
+
+      if (!result.ok) {
+        await otpService.recordEvent({
+          userId: null,
+          phoneE164: null,
+          ip: clientIp,
+          purpose,
+          channel: OTP_CHANNELS.MSG91_WIDGET,
+          outcome: 'BAD_CODE',
+          errorCode: result.error ?? 'MSG91_WIDGET_FAILED',
+        });
+        throw new InvalidOtpException('رمز التحقق من MSG91 غير صالح أو منتهي الصلاحية');
+      }
+
+      await otpService.recordEvent({
+        userId: null,
+        phoneE164: result.normalizedPhoneE164 ?? null,
+        ip: clientIp,
+        purpose,
+        channel: OTP_CHANNELS.MSG91_WIDGET,
+        outcome: 'VERIFIED',
+      });
+
+      return reply.status(200).send({
+        success: true,
+        data: {
+          verified: true,
+          channel: OTP_CHANNELS.MSG91_WIDGET,
+          phoneMasked: maskPhone(result.normalizedPhoneE164 ?? null),
+          emailVerified: Boolean(result.normalizedEmail),
+        },
+        message: 'تم التحقق من رمز MSG91 بنجاح',
+      });
+    } catch (err: any) {
+      if (trySendOtpError(err, reply)) {
+        return;
+      }
+      fastify.log.error(err, 'Unexpected otp/verify-widget-token error');
+      return reply.status(500).send({
+        success: false,
+        errorCode: 'INTERNAL_ERROR',
+        errorMessage: 'حدث خطأ أثناء التحقق من رمز MSG91',
       });
     }
   });

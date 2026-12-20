@@ -23,6 +23,15 @@ export const PLATFORM_SETTINGS_LEGACY_WITH_JSON_SELECT = {
   update: true,
 } as const;
 
+export const PLATFORM_SETTINGS_WITH_USDT_SELECT = {
+  ...PLATFORM_SETTINGS_LEGACY_WITH_JSON_SELECT,
+  usdtToSdgRate: true,
+  usdtRateUpdatedAt: true,
+  usdtRateSource: true,
+  usdtRateMode: true,
+  usdtMarginPercent: true,
+} as const;
+
 export const SUBSCRIPTION_PLAN_LEGACY_SELECT = {
   id: true,
   name: true,
@@ -75,6 +84,13 @@ export function stripUsdtSettingsFields(data: Record<string, any>): Record<strin
   delete clone.usdtRateSource;
   delete clone.usdtRateMode;
   delete clone.usdtMarginPercent;
+  delete clone.otpChannelMode;
+  return clone;
+}
+
+export function stripOtpChannelModeField(data: Record<string, any>): Record<string, any> {
+  const clone = { ...data };
+  delete clone.otpChannelMode;
   return clone;
 }
 
@@ -100,6 +116,14 @@ export function stripUsdtRequestFields(data: Record<string, any>): Record<string
 export async function findFirstPlatformSettingsSafe(prisma: PrismaClient): Promise<any | null> {
   try {
     return await (prisma.platformSettings as any).findFirst();
+  } catch (err) {
+    if (!isMissingColumnError(err)) throw err;
+  }
+
+  try {
+    return await (prisma.platformSettings as any).findFirst({
+      select: PLATFORM_SETTINGS_WITH_USDT_SELECT,
+    });
   } catch (err) {
     if (!isMissingColumnError(err)) throw err;
   }

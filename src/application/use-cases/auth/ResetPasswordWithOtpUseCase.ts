@@ -11,10 +11,18 @@ import { IAuditLogger } from '../../interfaces/IAuditLogger.js';
 import { defaultAuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
 import { OtpService } from '../../services/OtpService.js';
 import { findUserFirstSafe } from '../../../infrastructure/database/otpSchemaFallback.js';
+import {
+  defaultMsg91WidgetVerifier,
+  type IMsg91WidgetVerifier,
+} from '../../../infrastructure/otp/Msg91WidgetVerifier.js';
+import { InvalidOtpException } from '../../../domain/exceptions/OtpExceptions.js';
+import { OTP_CHANNELS } from '../../interfaces/IOtpProvider.js';
+import { normalizePhone } from '../../../domain/utils/phoneNormalizer.js';
 
 export interface ResetPasswordWithOtpInput {
   email: string;
-  otpCode: string;
+  otpCode?: string | undefined;
+  widgetAccessToken?: string | undefined;
   newPassword: string;
   ip?: string | undefined;
 }
@@ -26,18 +34,22 @@ export interface ResetPasswordWithOtpOutput {
 
 export class ResetPasswordWithOtpUseCase {
   private readonly otpService: OtpService;
+  private readonly widgetVerifier: IMsg91WidgetVerifier;
 
   constructor(
     private readonly prisma: PrismaClient = defaultPrisma,
     private readonly auditLogger: IAuditLogger = defaultAuditLogger,
-    otpService?: OtpService
+    otpService?: OtpService,
+    widgetVerifier?: IMsg91WidgetVerifier
   ) {
     this.otpService = otpService ?? new OtpService(this.prisma);
+    this.widgetVerifier = widgetVerifier ?? defaultMsg91WidgetVerifier;
   }
 
   async execute(input: ResetPasswordWithOtpInput): Promise<ResetPasswordWithOtpOutput> {
     const normalizedEmail = input.email.trim().toLowerCase();
-    const cleanOtp = input.otpCode.trim();
+    const cleanOtp = input.otpCode?.trim() || '';
+    const cleanWidgetToken = input.widgetAccessToken?.trim() || '';
     const clientIp = input.ip || 'unknown';
 
     // 1. Locate user by email (schema-fallback safe)
@@ -50,16 +62,70 @@ export class ResetPasswordWithOtpUseCase {
       },
     });
 
-    // 2. Verify OTP via hardened OtpService (10/hr IP limit checked even when user is null,
-    //    5 wrong attempts -> 15m lock, 5m expiry, constant-time HMAC+salt & legacy bcrypt,
-    //    unified INVALID_OR_EXPIRED_OTP error to avoid account enumeration, single-use invalidation)
-    await this.otpService.verifyOtp({
-      userId: user ? user.id : null,
-      phoneE164: user?.phoneE164 ?? null,
-      purpose: 'PASSWORD_RESET',
-      code: cleanOtp,
-      ip: clientIp,
-    });
+    // 2. Verify OTP via MSG91 Widget token OR hardened OtpService
+    if (cleanWidgetToken) {
+      await this.otpService.enforceIpVerifyLimit(
+        clientIp,
+        'PASSWORD_RESET',
+        user ? user.id : null,
+        user?.phoneE164 ?? null
+      );
+
+      const widgetResult = await this.widgetVerifier.verifyAccessToken(cleanWidgetToken);
+      if (!widgetResult.ok || !user) {
+        await this.otpService.recordEvent({
+          userId: user ? user.id : null,
+          phoneE164: user?.phoneE164 ?? null,
+          ip: clientIp,
+          purpose: 'PASSWORD_RESET',
+          channel: OTP_CHANNELS.MSG91_WIDGET,
+          outcome: 'BAD_CODE',
+          errorCode: widgetResult.error ?? 'MSG91_WIDGET_FAILED',
+        });
+        throw new InvalidOtpException();
+      }
+
+      const userPhones = [user.phoneE164, user.phone]
+        .map((p) => (p ? normalizePhone(p) : null))
+        .filter((p): p is string => Boolean(p));
+
+      const emailMismatch =
+        Boolean(widgetResult.normalizedEmail) &&
+        widgetResult.normalizedEmail !== normalizedEmail;
+      const phoneMismatch =
+        Boolean(widgetResult.normalizedPhoneE164) &&
+        (userPhones.length === 0 || !userPhones.includes(widgetResult.normalizedPhoneE164!));
+
+      if (emailMismatch || phoneMismatch) {
+        await this.otpService.recordEvent({
+          userId: user.id,
+          phoneE164: user.phoneE164 ?? null,
+          ip: clientIp,
+          purpose: 'PASSWORD_RESET',
+          channel: OTP_CHANNELS.MSG91_WIDGET,
+          outcome: 'BAD_CODE',
+          errorCode: 'IDENTIFIER_MISMATCH',
+        });
+        throw new InvalidOtpException();
+      }
+
+      await this.otpService.recordEvent({
+        userId: user.id,
+        phoneE164: user.phoneE164 ?? null,
+        ip: clientIp,
+        purpose: 'PASSWORD_RESET',
+        channel: OTP_CHANNELS.MSG91_WIDGET,
+        outcome: 'VERIFIED',
+      });
+    } else {
+      await this.otpService.verifyOtp({
+        userId: user ? user.id : null,
+        phoneE164: user?.phoneE164 ?? null,
+        purpose: 'PASSWORD_RESET',
+        code: cleanOtp,
+        ip: clientIp,
+      });
+    }
 
     // 3. Hash new password and update user (select: { id: true } for unmigrated schema compatibility)
     const newPasswordHash = await hashPassword(input.newPassword);

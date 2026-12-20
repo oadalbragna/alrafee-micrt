@@ -11,8 +11,10 @@ import bcrypt from 'bcryptjs';
 import type { PrismaClient } from '@prisma/client/wasm.js';
 import {
   OTP_CHANNELS,
+  OTP_DELIVERY_MODES,
   type IOtpProvider,
   type OtpChannel,
+  type OtpDeliveryMode,
   type OtpEventChannel,
   type OtpPurpose,
 } from '../interfaces/IOtpProvider.js';
@@ -58,6 +60,7 @@ export interface IssueOtpInput {
   phoneVerifiedAt?: Date | null | undefined;
   ip: string;
   locale?: string | undefined;
+  preferredMode?: OtpDeliveryMode | undefined;
 }
 
 export interface IssueOtpResult {
@@ -518,6 +521,16 @@ export class OtpService {
     await this.ensureIpSendLimit(ip || 'unknown', purpose, userId, phoneE164, now);
   }
 
+  async enforceIpVerifyLimit(
+    ip: string,
+    purpose: OtpPurpose,
+    userId: string | null = null,
+    phoneE164: string | null = null,
+    now: Date = new Date()
+  ): Promise<void> {
+    await this.ensureIpVerifyLimit(ip || 'unknown', purpose, userId, phoneE164, now);
+  }
+
   async recordEvent(event: {
     userId?: string | null | undefined;
     phoneE164?: string | null | undefined;
@@ -563,7 +576,10 @@ export class OtpService {
   }
 
   private canAttemptSms(input: IssueOtpInput): boolean {
-    if (!isSmsOtpEnabled()) return false;
+    if (input.preferredMode === OTP_DELIVERY_MODES.EMAIL) return false;
+    const smsAllowed =
+      input.preferredMode === OTP_DELIVERY_MODES.SMS || isSmsOtpEnabled();
+    if (!smsAllowed) return false;
     if (!input.phoneE164 || !toMsg91Mobiles(input.phoneE164)) return false;
     if (input.purpose === 'REGISTER' || input.purpose === 'PHONE_VERIFY') {
       return true;

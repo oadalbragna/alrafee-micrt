@@ -22,10 +22,12 @@ import { legalRoutes } from './routes/legal.routes.js';
 import { maintenanceMiddleware } from './middlewares/maintenanceMiddleware.js';
 import { IExchangeRateService } from '../../application/interfaces/IExchangeRateService.js';
 import type { OtpService } from '../../application/services/OtpService.js';
+import type { IMsg91WidgetVerifier } from '../../infrastructure/otp/Msg91WidgetVerifier.js';
 
 export interface BuildAppOptions {
   exchangeRateService?: IExchangeRateService | undefined;
   otpService?: OtpService | undefined;
+  msg91WidgetVerifier?: IMsg91WidgetVerifier | undefined;
 }
 
 export async function buildApp(options: BuildAppOptions = {}) {
@@ -74,6 +76,9 @@ export async function buildApp(options: BuildAppOptions = {}) {
   await app.register(authRoutes, {
     prefix: '/api/v1/auth',
     ...(options.otpService ? { otpService: options.otpService } : {}),
+    ...(options.msg91WidgetVerifier
+      ? { msg91WidgetVerifier: options.msg91WidgetVerifier }
+      : {}),
   });
 
   // API v1 Public Settings Routes

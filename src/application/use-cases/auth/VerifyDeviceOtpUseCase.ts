@@ -16,10 +16,17 @@ import {
 import { InactiveUserException } from '../../../domain/exceptions/InactiveUserException.js';
 import { OtpService } from '../../services/OtpService.js';
 import { findUserUniqueSafe } from '../../../infrastructure/database/otpSchemaFallback.js';
+import {
+  defaultMsg91WidgetVerifier,
+  type IMsg91WidgetVerifier,
+} from '../../../infrastructure/otp/Msg91WidgetVerifier.js';
+import { OTP_CHANNELS } from '../../interfaces/IOtpProvider.js';
+import { normalizePhone } from '../../../domain/utils/phoneNormalizer.js';
 
 export interface VerifyDeviceOtpInput {
   tempToken: string;
-  otpCode: string;
+  otpCode?: string | undefined;
+  widgetAccessToken?: string | undefined;
   deviceFingerprint: string;
   deviceLabel?: string | undefined;
   ip?: string | undefined;
@@ -41,13 +48,16 @@ export interface VerifyDeviceOtpOutput {
 
 export class VerifyDeviceOtpUseCase {
   private readonly otpService: OtpService;
+  private readonly widgetVerifier: IMsg91WidgetVerifier;
 
   constructor(
     private readonly prisma: PrismaClient = defaultPrisma,
     private readonly auditLogger: IAuditLogger = defaultAuditLogger,
-    otpService?: OtpService
+    otpService?: OtpService,
+    widgetVerifier?: IMsg91WidgetVerifier
   ) {
     this.otpService = otpService ?? new OtpService(this.prisma);
+    this.widgetVerifier = widgetVerifier ?? defaultMsg91WidgetVerifier;
   }
 
   async execute(input: VerifyDeviceOtpInput): Promise<VerifyDeviceOtpOutput> {
@@ -74,10 +84,11 @@ export class VerifyDeviceOtpUseCase {
       throw new InvalidOtpException('رمز التحقق المؤقت منتهي الصلاحية أو غير صالح');
     }
 
-    const cleanOtp = input.otpCode?.trim();
+    const cleanOtp = input.otpCode?.trim() || '';
+    const cleanWidgetToken = input.widgetAccessToken?.trim() || '';
     const cleanFingerprint = input.deviceFingerprint?.trim();
 
-    if (!cleanOtp || !cleanFingerprint) {
+    if ((!cleanOtp && !cleanWidgetToken) || !cleanFingerprint) {
       throw new InvalidOtpException('كود التحقق وبصمة الجهاز مطلوبان لإتمام التحقق');
     }
 
@@ -95,14 +106,86 @@ export class VerifyDeviceOtpUseCase {
       throw new InactiveUserException('حساب الشبكة موقوف أو محذوف');
     }
 
-    // 3. Verify OTP via hardened OtpService (IP limit, 5-attempt 15m lock, 5m expiry, HMAC+salt/bcrypt, single-use)
-    await this.otpService.verifyOtp({
-      userId: user.id,
-      phoneE164: user.phoneE164 ?? null,
-      purpose: 'LOGIN_DEVICE',
-      code: cleanOtp,
-      ip: clientIp,
-    });
+    // 3. Verify OTP via MSG91 Widget server-side token check OR hardened OtpService
+    if (cleanWidgetToken) {
+      await this.otpService.enforceIpVerifyLimit(
+        clientIp,
+        'LOGIN_DEVICE',
+        user.id,
+        user.phoneE164 ?? null
+      );
+
+      const widgetResult = await this.widgetVerifier.verifyAccessToken(cleanWidgetToken);
+      if (!widgetResult.ok) {
+        await this.otpService.recordEvent({
+          userId: user.id,
+          phoneE164: user.phoneE164 ?? null,
+          ip: clientIp,
+          purpose: 'LOGIN_DEVICE',
+          channel: OTP_CHANNELS.MSG91_WIDGET,
+          outcome: 'BAD_CODE',
+          errorCode: widgetResult.error ?? 'MSG91_WIDGET_FAILED',
+        });
+        throw new InvalidOtpException('رمز التحقق غير صحيح أو منتهي الصلاحية');
+      }
+
+      // Guard against cross-account token reuse when MSG91 returns an identifier
+      const userPhones = [user.phoneE164, user.phone]
+        .map((p) => (p ? normalizePhone(p) : null))
+        .filter((p): p is string => Boolean(p));
+      const userEmail = user.email?.trim().toLowerCase() || null;
+
+      if (
+        widgetResult.normalizedPhoneE164 &&
+        userPhones.length > 0 &&
+        !userPhones.includes(widgetResult.normalizedPhoneE164)
+      ) {
+        await this.otpService.recordEvent({
+          userId: user.id,
+          phoneE164: user.phoneE164 ?? null,
+          ip: clientIp,
+          purpose: 'LOGIN_DEVICE',
+          channel: OTP_CHANNELS.MSG91_WIDGET,
+          outcome: 'BAD_CODE',
+          errorCode: 'IDENTIFIER_MISMATCH',
+        });
+        throw new InvalidOtpException('رمز التحقق لا يطابق رقم الهاتف المسجل لهذا الحساب');
+      }
+
+      if (
+        widgetResult.normalizedEmail &&
+        userEmail &&
+        widgetResult.normalizedEmail !== userEmail
+      ) {
+        await this.otpService.recordEvent({
+          userId: user.id,
+          phoneE164: user.phoneE164 ?? null,
+          ip: clientIp,
+          purpose: 'LOGIN_DEVICE',
+          channel: OTP_CHANNELS.MSG91_WIDGET,
+          outcome: 'BAD_CODE',
+          errorCode: 'IDENTIFIER_MISMATCH',
+        });
+        throw new InvalidOtpException('رمز التحقق لا يطابق البريد الإلكتروني المسجل لهذا الحساب');
+      }
+
+      await this.otpService.recordEvent({
+        userId: user.id,
+        phoneE164: widgetResult.normalizedPhoneE164 ?? user.phoneE164 ?? null,
+        ip: clientIp,
+        purpose: 'LOGIN_DEVICE',
+        channel: OTP_CHANNELS.MSG91_WIDGET,
+        outcome: 'VERIFIED',
+      });
+    } else {
+      await this.otpService.verifyOtp({
+        userId: user.id,
+        phoneE164: user.phoneE164 ?? null,
+        purpose: 'LOGIN_DEVICE',
+        code: cleanOtp,
+        ip: clientIp,
+      });
+    }
 
     // 4. Atomic persistence: register TrustedDevice & update last login
     await this.prisma.$transaction([

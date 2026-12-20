@@ -565,6 +565,7 @@ model PlatformSettings {
   usdtRateSource    String?
   usdtRateMode      String?
   usdtMarginPercent Decimal?  @db.Decimal(5, 2)
+  otpChannelMode    String?
   updatedAt         DateTime  @updatedAt
 
   @@map("platform_settings")

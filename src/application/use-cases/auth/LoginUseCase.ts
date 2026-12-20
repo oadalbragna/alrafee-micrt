@@ -19,7 +19,15 @@ import { getMaintenanceConfig } from '../../../presentation/http/middlewares/mai
 import { OtpService } from '../../services/OtpService.js';
 import { EmailOtpProvider } from '../../../infrastructure/otp/EmailOtpProvider.js';
 import { maskPhone } from '../../../domain/utils/phoneNormalizer.js';
-import { OTP_CHANNELS, type OtpChannel } from '../../interfaces/IOtpProvider.js';
+import {
+  isWidgetDeliveryMode,
+  OTP_CHANNELS,
+  OTP_DELIVERY_MODES,
+  type OtpDeliveryMode,
+} from '../../interfaces/IOtpProvider.js';
+import { resolveEffectiveOtpDeliveryMode } from '../settings/GetPublicSettingsUseCase.js';
+import { getMsg91WidgetEnvConfig } from '../../../infrastructure/otp/Msg91WidgetVerifier.js';
+import { toMsg91Mobiles } from '../../../infrastructure/otp/SmsMsg91Provider.js';
 
 export interface LoginInput {
   identifier?: string | undefined;
@@ -43,7 +51,9 @@ export interface LoginOutput {
   } | undefined;
   requiresDeviceVerification?: boolean | undefined;
   tempToken?: string | undefined;
-  channel?: OtpChannel | undefined;
+  channel?: OtpDeliveryMode | undefined;
+  otpProvider?: 'BACKEND' | 'MSG91_WIDGET' | undefined;
+  widgetIdentifier?: string | undefined;
   emailMasked?: string | undefined;
   phoneMasked?: string | null | undefined;
   message?: string | undefined;
@@ -185,23 +195,6 @@ export class LoginUseCase {
           },
         });
       } else {
-        // Untrusted / new device: issue OTP via hardened OtpService.
-        // STRICT FAIL-CLOSED: If OTP delivery fails, throw OtpSendFailedException and
-        // NEVER auto-trust the device or issue a session token.
-        const otpResult = await this.otpService.issueAndSendOtp({
-          userId: user.id,
-          purpose: 'LOGIN_DEVICE',
-          email: user.email ?? null,
-          phoneE164: user.phoneE164 ?? null,
-          phoneVerifiedAt: user.phoneVerifiedAt ?? null,
-          ip: input.ip || 'unknown',
-        });
-
-        const tempToken = signTempToken({
-          userId: user.id,
-          tenantId: user.tenantId,
-        });
-
         const maskEmail = (email?: string | null): string => {
           if (!email || !email.includes('@')) return 'بريدك الإلكتروني المسجل';
           const parts = email.split('@');
@@ -212,10 +205,65 @@ export class LoginUseCase {
           return `${maskedLocal}@${domain}`;
         };
 
+        const effectiveMode = await resolveEffectiveOtpDeliveryMode(this.prisma);
+        const widgetEnv = getMsg91WidgetEnvConfig();
+        const widgetMobile = user.phoneE164 ? toMsg91Mobiles(user.phoneE164) : null;
+        const widgetIdentifier = widgetMobile ?? (user.email?.trim() || null);
+
+        if (isWidgetDeliveryMode(effectiveMode) && widgetEnv.configured && widgetIdentifier) {
+          await this.otpService.enforceIpSendLimit(
+            input.ip || 'unknown',
+            'LOGIN_DEVICE',
+            user.id,
+            user.phoneE164 ?? null
+          );
+
+          const tempToken = signTempToken({
+            userId: user.id,
+            tenantId: user.tenantId,
+          });
+
+          return {
+            requiresDeviceVerification: true,
+            tempToken,
+            channel: effectiveMode,
+            otpProvider: 'MSG91_WIDGET',
+            widgetIdentifier,
+            emailMasked: maskEmail(user.email),
+            ...(user.phoneE164 ? { phoneMasked: maskPhone(user.phoneE164) } : {}),
+            message:
+              effectiveMode === OTP_DELIVERY_MODES.WHATSAPP
+                ? 'يرجى إتمام التحقق عبر واتساب لتأكيد هذا الجهاز الجديد'
+                : 'يرجى إتمام التحقق عبر MSG91 لتأكيد هذا الجهاز الجديد',
+          };
+        }
+
+        // Untrusted / new device: issue OTP via hardened OtpService.
+        // STRICT FAIL-CLOSED: If OTP delivery fails, throw OtpSendFailedException and
+        // NEVER auto-trust the device or issue a session token.
+        const otpResult = await this.otpService.issueAndSendOtp({
+          userId: user.id,
+          purpose: 'LOGIN_DEVICE',
+          email: user.email ?? null,
+          phoneE164: user.phoneE164 ?? null,
+          phoneVerifiedAt: user.phoneVerifiedAt ?? null,
+          ip: input.ip || 'unknown',
+          preferredMode:
+            effectiveMode === OTP_DELIVERY_MODES.EMAIL || effectiveMode === OTP_DELIVERY_MODES.SMS
+              ? effectiveMode
+              : undefined,
+        });
+
+        const tempToken = signTempToken({
+          userId: user.id,
+          tenantId: user.tenantId,
+        });
+
         return {
           requiresDeviceVerification: true,
           tempToken,
           channel: otpResult.channel,
+          otpProvider: 'BACKEND',
           emailMasked: maskEmail(user.email),
           ...(otpResult.channel === OTP_CHANNELS.SMS ? { phoneMasked: maskPhone(user.phoneE164) } : {}),
           message:
