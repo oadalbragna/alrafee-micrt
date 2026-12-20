@@ -22,12 +22,12 @@ import { legalRoutes } from './routes/legal.routes.js';
 import { maintenanceMiddleware } from './middlewares/maintenanceMiddleware.js';
 import { IExchangeRateService } from '../../application/interfaces/IExchangeRateService.js';
 import type { OtpService } from '../../application/services/OtpService.js';
-import type { IMsg91WidgetVerifier } from '../../infrastructure/otp/Msg91WidgetVerifier.js';
+import type { IMsg91WidgetClient } from '../../infrastructure/otp/Msg91WidgetClient.js';
 
 export interface BuildAppOptions {
   exchangeRateService?: IExchangeRateService | undefined;
   otpService?: OtpService | undefined;
-  msg91WidgetVerifier?: IMsg91WidgetVerifier | undefined;
+  msg91WidgetClient?: IMsg91WidgetClient | undefined;
 }
 
 export async function buildApp(options: BuildAppOptions = {}) {
@@ -76,8 +76,8 @@ export async function buildApp(options: BuildAppOptions = {}) {
   await app.register(authRoutes, {
     prefix: '/api/v1/auth',
     ...(options.otpService ? { otpService: options.otpService } : {}),
-    ...(options.msg91WidgetVerifier
-      ? { msg91WidgetVerifier: options.msg91WidgetVerifier }
+    ...(options.msg91WidgetClient
+      ? { msg91WidgetClient: options.msg91WidgetClient }
       : {}),
   });
 
@@ -91,6 +91,9 @@ export async function buildApp(options: BuildAppOptions = {}) {
   await app.register(adminRoutes, {
     prefix: '/api/v1/admin',
     ...(options.exchangeRateService ? { exchangeRateService: options.exchangeRateService } : {}),
+    ...(options.msg91WidgetClient
+      ? { msg91WidgetClient: options.msg91WidgetClient }
+      : {}),
   });
 
   // API v1 Subscription & Licensing Routes

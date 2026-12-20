@@ -83,8 +83,8 @@ export class RequestPasswordResetUseCase {
         phoneVerifiedAt: user.phoneVerifiedAt ?? null,
         ip: clientIp,
         preferredMode:
-          effectiveMode === OTP_DELIVERY_MODES.EMAIL || effectiveMode === OTP_DELIVERY_MODES.SMS
-            ? effectiveMode
+          effectiveMode === OTP_DELIVERY_MODES.EMAIL
+            ? OTP_DELIVERY_MODES.EMAIL
             : undefined,
       });
     } catch (err) {

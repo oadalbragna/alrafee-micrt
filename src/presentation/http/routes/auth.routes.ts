@@ -15,7 +15,8 @@ import {
   deleteAccountSchema,
   sendPhoneOtpSchema,
   verifyPhoneOtpSchema,
-  verifyWidgetTokenSchema,
+  orchestratedOtpRequestSchema,
+  orchestratedOtpVerifySchema,
 } from '../../validators/auth.validator.js';
 import { registerSchema } from '../../validators/register.validator.js';
 import { LoginUseCase } from '../../../application/use-cases/auth/LoginUseCase.js';
@@ -27,9 +28,14 @@ import { DeleteOwnAccountUseCase, ForbiddenAccountDeletionException } from '../.
 import { OTP_CHANNELS, OTP_DELIVERY_MODES } from '../../../application/interfaces/IOtpProvider.js';
 import { OtpService } from '../../../application/services/OtpService.js';
 import {
-  defaultMsg91WidgetVerifier,
-  type IMsg91WidgetVerifier,
-} from '../../../infrastructure/otp/Msg91WidgetVerifier.js';
+  maskEmailAddress,
+  OrchestratedOtpService,
+} from '../../../application/services/OrchestratedOtpService.js';
+import { OtpConfigService } from '../../../application/services/OtpConfigService.js';
+import {
+  defaultMsg91WidgetClient,
+  type IMsg91WidgetClient,
+} from '../../../infrastructure/otp/Msg91WidgetClient.js';
 import { resolveEffectiveOtpDeliveryMode } from '../../../application/use-cases/settings/GetPublicSettingsUseCase.js';
 import { PrismaUserRepository } from '../../../infrastructure/database/repositories/PrismaUserRepository.js';
 import { AuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
@@ -40,28 +46,67 @@ import { ConflictException } from '../../../domain/exceptions/ConflictException.
 import {
   InvalidOtpException,
   InvalidPhoneException,
+  OtpChannelUnavailableException,
   OtpLockedException,
   OtpRateLimitedException,
   OtpSendFailedException,
+  OtpWhatsappBlockedException,
+  OtpWhatsappLockedException,
 } from '../../../domain/exceptions/OtpExceptions.js';
 import { MaintenanceException } from '../../../domain/exceptions/MaintenanceException.js';
 import { maskPhone, normalizePhone } from '../../../domain/utils/phoneNormalizer.js';
 import { authMiddleware } from '../middlewares/authMiddleware.js';
 import { prisma } from '../../../infrastructure/database/prisma.js';
 import {
+  findUserFirstSafe,
   findUserUniqueSafe,
+  hasOrchestratedOtpTables,
   updateUserPhoneWithFallback,
   updateUserSafe,
 } from '../../../infrastructure/database/otpSchemaFallback.js';
-import { verifyTempToken } from '../../../infrastructure/security/jwt.js';
+import { verifyTempToken, verifyToken } from '../../../infrastructure/security/jwt.js';
+import { hashPassword } from '../../../infrastructure/security/password.js';
 import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
 export interface AuthRoutesOptions {
   otpService?: OtpService | undefined;
-  msg91WidgetVerifier?: IMsg91WidgetVerifier | undefined;
+  msg91WidgetClient?: IMsg91WidgetClient | undefined;
 }
 
 function trySendOtpError(err: any, reply: FastifyReply): boolean {
+  if (err instanceof OtpWhatsappLockedException || err?.code === 'OTP_WHATSAPP_LOCKED') {
+    reply.status(423).send({
+      success: false,
+      errorCode: 'OTP_WHATSAPP_LOCKED',
+      errorMessage: err.message,
+    });
+    return true;
+  }
+
+  if (err instanceof OtpWhatsappBlockedException || err?.code === 'OTP_WHATSAPP_BLOCKED') {
+    const retryAfterSeconds = Number(err.retryAfterSeconds) || 300;
+    reply
+      .header('Retry-After', String(retryAfterSeconds))
+      .status(429)
+      .send({
+        success: false,
+        errorCode: 'OTP_WHATSAPP_BLOCKED',
+        errorMessage: err.message,
+        retryAfterSeconds,
+      });
+    return true;
+  }
+
+  if (err instanceof OtpChannelUnavailableException || err?.code === 'OTP_CHANNEL_UNAVAILABLE') {
+    reply.status(503).send({
+      success: false,
+      errorCode: 'OTP_CHANNEL_UNAVAILABLE',
+      errorMessage: err.message,
+      ...(err.suggestedChannel ? { suggestedChannel: err.suggestedChannel } : {}),
+    });
+    return true;
+  }
+
   if (err instanceof OtpLockedException || err?.code === 'OTP_LOCKED') {
     const retryAfterSeconds = Number(err.retryAfterSeconds) || 900;
     reply
@@ -127,21 +172,32 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
   const userRepository = new PrismaUserRepository();
   const auditLogger = new AuditLogger();
   const otpService = options.otpService ?? new OtpService(prisma);
-  const msg91WidgetVerifier = options.msg91WidgetVerifier ?? defaultMsg91WidgetVerifier;
-  const loginUseCase = new LoginUseCase(userRepository, auditLogger, prisma, undefined, otpService);
+  const otpConfigService = new OtpConfigService(prisma);
+  const msg91WidgetClient = options.msg91WidgetClient ?? defaultMsg91WidgetClient;
+  const orchestratedOtpService = new OrchestratedOtpService(prisma, {
+    otpService,
+    configService: otpConfigService,
+    widgetClient: msg91WidgetClient,
+  });
+  const loginUseCase = new LoginUseCase(
+    userRepository,
+    auditLogger,
+    prisma,
+    undefined,
+    otpService,
+    orchestratedOtpService
+  );
   const verifyDeviceOtpUseCase = new VerifyDeviceOtpUseCase(
     prisma,
     auditLogger,
-    otpService,
-    msg91WidgetVerifier
+    otpService
   );
   const registerTenantUseCase = new RegisterTenantUseCase(prisma, auditLogger);
   const requestPasswordResetUseCase = new RequestPasswordResetUseCase(prisma, undefined, otpService);
   const resetPasswordWithOtpUseCase = new ResetPasswordWithOtpUseCase(
     prisma,
     auditLogger,
-    otpService,
-    msg91WidgetVerifier
+    otpService
   );
   const deleteOwnAccountUseCase = new DeleteOwnAccountUseCase(prisma, auditLogger);
 
@@ -354,7 +410,6 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
       const result = await resetPasswordWithOtpUseCase.execute({
         email: parseResult.data.email,
         otpCode: parseResult.data.otpCode,
-        widgetAccessToken: parseResult.data.widgetAccessToken,
         newPassword: parseResult.data.newPassword,
         ip: request.ip,
       });
@@ -397,7 +452,6 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
       const result = await verifyDeviceOtpUseCase.execute({
         tempToken: parseResult.data.tempToken,
         otpCode: parseResult.data.otpCode,
-        widgetAccessToken: parseResult.data.widgetAccessToken,
         deviceFingerprint: parseResult.data.deviceFingerprint,
         deviceLabel: parseResult.data.deviceLabel,
         ip: request.ip,
@@ -480,8 +534,8 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         phoneVerifiedAt: user.phoneVerifiedAt ?? null,
         ip: request.ip || 'unknown',
         preferredMode:
-          effectiveMode === OTP_DELIVERY_MODES.EMAIL || effectiveMode === OTP_DELIVERY_MODES.SMS
-            ? effectiveMode
+          effectiveMode === OTP_DELIVERY_MODES.EMAIL
+            ? OTP_DELIVERY_MODES.EMAIL
             : undefined,
       });
 
@@ -553,8 +607,8 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         ip: request.ip || 'unknown',
         locale: parseResult.data.locale,
         preferredMode:
-          effectiveMode === OTP_DELIVERY_MODES.EMAIL || effectiveMode === OTP_DELIVERY_MODES.SMS
-            ? effectiveMode
+          effectiveMode === OTP_DELIVERY_MODES.EMAIL
+            ? OTP_DELIVERY_MODES.EMAIL
             : undefined,
       });
 
@@ -611,71 +665,14 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         }
       }
 
-      let verifiedPhone: string | null = normalizedPhone;
-      const widgetToken = parseResult.data.widgetAccessToken?.trim();
-
-      if (widgetToken) {
-        await otpService.enforceIpVerifyLimit(
-          request.ip || 'unknown',
-          'PHONE_VERIFY',
-          userId,
-          normalizedPhone
-        );
-
-        const widgetResult = await msg91WidgetVerifier.verifyAccessToken(widgetToken);
-        if (!widgetResult.ok) {
-          await otpService.recordEvent({
-            userId,
-            phoneE164: normalizedPhone,
-            ip: request.ip || 'unknown',
-            purpose: 'PHONE_VERIFY',
-            channel: OTP_CHANNELS.MSG91_WIDGET,
-            outcome: 'BAD_CODE',
-            errorCode: widgetResult.error ?? 'MSG91_WIDGET_FAILED',
-          });
-          throw new InvalidOtpException('رمز التحقق غير صحيح أو منتهي الصلاحية');
-        }
-
-        if (
-          normalizedPhone &&
-          widgetResult.normalizedPhoneE164 &&
-          normalizedPhone !== widgetResult.normalizedPhoneE164
-        ) {
-          await otpService.recordEvent({
-            userId,
-            phoneE164: normalizedPhone,
-            ip: request.ip || 'unknown',
-            purpose: 'PHONE_VERIFY',
-            channel: OTP_CHANNELS.MSG91_WIDGET,
-            outcome: 'BAD_CODE',
-            errorCode: 'IDENTIFIER_MISMATCH',
-          });
-          throw new InvalidOtpException('رقم الهاتف الموثّق لا يطابق الرقم المطلوب');
-        }
-
-        verifiedPhone = widgetResult.normalizedPhoneE164 ?? normalizedPhone;
-        if (!verifiedPhone) {
-          throw new InvalidPhoneException();
-        }
-
-        await otpService.recordEvent({
-          userId,
-          phoneE164: verifiedPhone,
-          ip: request.ip || 'unknown',
-          purpose: 'PHONE_VERIFY',
-          channel: OTP_CHANNELS.MSG91_WIDGET,
-          outcome: 'VERIFIED',
-        });
-      } else {
-        const verifyResult = await otpService.verifyOtp({
-          userId,
-          phoneE164: normalizedPhone,
-          purpose: 'PHONE_VERIFY',
-          code: parseResult.data.otpCode!,
-          ip: request.ip || 'unknown',
-        });
-        verifiedPhone = verifyResult.phoneE164 || normalizedPhone;
-      }
+      const verifyResult = await otpService.verifyOtp({
+        userId,
+        phoneE164: normalizedPhone,
+        purpose: 'PHONE_VERIFY',
+        code: parseResult.data.otpCode,
+        ip: request.ip || 'unknown',
+      });
+      const verifiedPhone = verifyResult.phoneE164 || normalizedPhone;
 
       const phoneVerifiedAt = new Date();
 
@@ -718,68 +715,418 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
   });
 
   // --------------------------------------------------------------------------
-  // POST /api/v1/auth/otp/verify-widget-token
-  // Server-side verification of MSG91 OTP Widget JWT access-token
+  // POST /api/v1/auth/otp/request
+  // Server-orchestrated OTP request (EMAIL | WHATSAPP) for:
+  //   - LOGIN_DEVICE (requires valid tempToken from password-verified /login)
+  //   - PHONE_VERIFY (requires Authorization Bearer JWT)
+  //   - PASSWORD_RESET (requires email; anti-enumeration + phoneVerifiedAt on WA)
   // --------------------------------------------------------------------------
-  fastify.post('/otp/verify-widget-token', async (request, reply) => {
-    const parseResult = verifyWidgetTokenSchema.safeParse(request.body ?? {});
+  fastify.post('/otp/request', async (request, reply) => {
+    const parseResult = orchestratedOtpRequestSchema.safeParse(request.body ?? {});
     if (!parseResult.success) {
       return reply.status(400).send({
         success: false,
         errorCode: 'VALIDATION_ERROR',
-        errorMessage: 'رمز تحقق MSG91 مطلوب وصالح',
+        errorMessage: 'بيانات طلب رمز التحقق غير صالحة',
         details: parseResult.error.flatten().fieldErrors,
       });
     }
 
+    const { purpose, channel, tempToken, email, phone, locale, retryRequestId } = parseResult.data;
+    const clientIp = request.ip || 'unknown';
+
     try {
-      const purpose = parseResult.data.purpose ?? 'PHONE_VERIFY';
-      const clientIp = request.ip || 'unknown';
+      if (purpose === 'LOGIN_DEVICE') {
+        if (!tempToken) {
+          return reply.status(400).send({
+            success: false,
+            errorCode: 'VALIDATION_ERROR',
+            errorMessage: 'رمز الجلسة المؤقت مطلوب بعد التحقق من كلمة المرور',
+          });
+        }
+        let payload: { userId: string; tenantId: string };
+        try {
+          payload = verifyTempToken(tempToken);
+        } catch {
+          return reply.status(401).send({
+            success: false,
+            errorCode: 'INVALID_TEMP_TOKEN',
+            errorMessage: 'انتهت صلاحية الجلسة المؤقتة، يرجى إعادة تسجيل الدخول',
+          });
+        }
 
-      await otpService.enforceIpVerifyLimit(clientIp, purpose, null, null);
-      const result = await msg91WidgetVerifier.verifyAccessToken(parseResult.data.accessToken);
+        const user = await findUserUniqueSafe(prisma, { where: { id: payload.userId } });
+        if (!user || user.status !== 'ACTIVE') {
+          return reply.status(403).send({
+            success: false,
+            errorCode: 'ACCOUNT_INACTIVE',
+            errorMessage: 'الحساب غير نشط',
+          });
+        }
 
-      if (!result.ok) {
-        await otpService.recordEvent({
-          userId: null,
-          phoneE164: null,
+        // F-03: Phone comes strictly from stored user record, never client body
+        const result = await orchestratedOtpService.requestOtp({
+          purpose: 'LOGIN_DEVICE',
+          channel,
+          userId: user.id,
+          email: user.email ?? null,
+          phoneE164: user.phoneE164 ?? null,
+          phoneVerifiedAt: user.phoneVerifiedAt ?? null,
           ip: clientIp,
-          purpose,
-          channel: OTP_CHANNELS.MSG91_WIDGET,
-          outcome: 'BAD_CODE',
-          errorCode: result.error ?? 'MSG91_WIDGET_FAILED',
+          locale,
+          retryRequestId,
         });
-        throw new InvalidOtpException('رمز التحقق من MSG91 غير صالح أو منتهي الصلاحية');
+
+        return reply.status(200).send({ success: true, data: result });
       }
 
-      await otpService.recordEvent({
-        userId: null,
-        phoneE164: result.normalizedPhoneE164 ?? null,
-        ip: clientIp,
-        purpose,
-        channel: OTP_CHANNELS.MSG91_WIDGET,
-        outcome: 'VERIFIED',
+      if (purpose === 'PHONE_VERIFY') {
+        const authHeader = request.headers.authorization;
+        if (!authHeader || !authHeader.startsWith('Bearer ')) {
+          return reply.status(401).send({
+            success: false,
+            errorCode: 'UNAUTHORIZED',
+            errorMessage: 'المصادقة مطلوبة لتوثيق رقم الهاتف',
+          });
+        }
+        let jwtUser: { userId: string; tenantId: string; role: string };
+        try {
+          jwtUser = verifyToken(authHeader.slice(7).trim());
+        } catch {
+          return reply.status(401).send({
+            success: false,
+            errorCode: 'UNAUTHORIZED',
+            errorMessage: 'رمز الجلسة غير صالح أو منتهي الصلاحية',
+          });
+        }
+
+        const user = await findUserUniqueSafe(prisma, { where: { id: jwtUser.userId } });
+        if (!user || user.status !== 'ACTIVE') {
+          return reply.status(404).send({
+            success: false,
+            errorCode: 'USER_NOT_FOUND',
+            errorMessage: 'المستخدم غير موجود',
+          });
+        }
+
+        const rawPhone = phone ?? user.phoneE164 ?? user.phone ?? '';
+        const normalizedPhone = normalizePhone(rawPhone);
+        if (!normalizedPhone) {
+          throw new InvalidPhoneException();
+        }
+
+        const result = await orchestratedOtpService.requestOtp({
+          purpose: 'PHONE_VERIFY',
+          channel,
+          userId: user.id,
+          email: user.email ?? null,
+          phoneE164: normalizedPhone,
+          phoneVerifiedAt: null,
+          ip: clientIp,
+          locale,
+          retryRequestId,
+        });
+
+        return reply.status(200).send({ success: true, data: result });
+      }
+
+      // PASSWORD_RESET
+      if (!email) {
+        return reply.status(400).send({
+          success: false,
+          errorCode: 'VALIDATION_ERROR',
+          errorMessage: 'البريد الإلكتروني مطلوب لاستعادة كلمة المرور',
+        });
+      }
+
+      // F-04: Reject WHATSAPP BEFORE user lookup when mode=EMAIL or WhatsApp disabled
+      if (channel === OTP_CHANNELS.WHATSAPP) {
+        const chStatus = await otpConfigService.getEffectiveChannelStatus();
+        if (chStatus.otpChannelMode === OTP_DELIVERY_MODES.EMAIL || !chStatus.whatsappEnabled) {
+          throw new OtpChannelUnavailableException(
+            'التحقق عبر واتساب غير متاح حالياً. يمكنك استخدام البريد الإلكتروني',
+            OTP_CHANNELS.EMAIL
+          );
+        }
+      }
+
+      // Enforce per-IP hourly send limit BEFORE user lookup (anti-enumeration)
+      await otpService.enforceIpSendLimit(clientIp, 'PASSWORD_RESET');
+
+      const normalizedEmail = email.trim().toLowerCase();
+      const user = await findUserFirstSafe(prisma, {
+        where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
       });
+
+      if (channel === OTP_CHANNELS.WHATSAPP) {
+        // F-03 + Anti-enumeration: unified error if user missing OR phone unverified
+        if (!user || user.status !== 'ACTIVE' || !user.phoneE164 || !user.phoneVerifiedAt) {
+          throw new OtpChannelUnavailableException(
+            'استعادة كلمة المرور عبر واتساب متاحة فقط للحسابات ذات رقم هاتف موثّق. يرجى استخدام البريد الإلكتروني',
+            OTP_CHANNELS.EMAIL
+          );
+        }
+      } else if (!user || user.status !== 'ACTIVE' || !user.email) {
+        // Anti-enumeration on EMAIL password reset
+        return reply.status(200).send({
+          success: true,
+          data: {
+            requestId: null,
+            channel: OTP_CHANNELS.EMAIL,
+            retryAfterSeconds: 60,
+            expiresIn: 300,
+            maskedDestination: maskEmailAddress(normalizedEmail),
+          },
+        });
+      }
+
+      const result = await orchestratedOtpService.requestOtp({
+        purpose: 'PASSWORD_RESET',
+        channel,
+        userId: user.id,
+        email: user.email ?? normalizedEmail,
+        phoneE164: user.phoneE164 ?? null,
+        phoneVerifiedAt: user.phoneVerifiedAt ?? null,
+        ip: clientIp,
+        locale,
+        retryRequestId,
+      });
+
+      return reply.status(200).send({ success: true, data: result });
+    } catch (err: any) {
+      if (trySendOtpError(err, reply)) {
+        return;
+      }
+      fastify.log.error(err, 'Unexpected /auth/otp/request error');
+      return reply.status(500).send({
+        success: false,
+        errorCode: 'INTERNAL_ERROR',
+        errorMessage: 'حدث خطأ أثناء إرسال رمز التحقق',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/v1/auth/otp/verify
+  // Server-orchestrated single-use OTP verification -> completes purpose flow.
+  // NEVER accepts client widgetAccessToken.
+  // --------------------------------------------------------------------------
+  fastify.post('/otp/verify', async (request, reply) => {
+    const parseResult = orchestratedOtpVerifySchema.safeParse(request.body ?? {});
+    if (!parseResult.success) {
+      return reply.status(400).send({
+        success: false,
+        errorCode: 'VALIDATION_ERROR',
+        errorMessage: 'بيانات التحقق من الرمز غير صالحة',
+        details: parseResult.error.flatten().fieldErrors,
+      });
+    }
+
+    const { requestId, code, purpose: declaredPurpose, tempToken, deviceFingerprint, deviceLabel, newPassword } =
+      parseResult.data;
+    const clientIp = request.ip || 'unknown';
+
+    try {
+      const schemaReady = await hasOrchestratedOtpTables(prisma);
+      if (!schemaReady) {
+        throw new InvalidOtpException();
+      }
+
+      // Inspect stored request purpose to enforce caller credentials BEFORE consuming
+      const storedReq = await (prisma as any).otpRequest.findUnique({
+        where: { id: requestId },
+        select: { id: true, purpose: true, userId: true },
+      });
+
+      const effectivePurpose = (declaredPurpose ?? storedReq?.purpose) as
+        | 'LOGIN_DEVICE'
+        | 'PHONE_VERIFY'
+        | 'PASSWORD_RESET'
+        | undefined;
+
+      if (!effectivePurpose) {
+        // Still apply IP verify limit & unified error when requestId doesn't exist
+        await orchestratedOtpService.verifyOtp({
+          requestId,
+          code,
+          ip: clientIp,
+        });
+        throw new InvalidOtpException();
+      }
+
+      if (effectivePurpose === 'LOGIN_DEVICE') {
+        if (!tempToken || !deviceFingerprint) {
+          return reply.status(400).send({
+            success: false,
+            errorCode: 'VALIDATION_ERROR',
+            errorMessage: 'رمز الجلسة المؤقت وبصمة الجهاز مطلوبان لتأكيد الجهاز',
+          });
+        }
+        let tempPayload: { userId: string; tenantId: string };
+        try {
+          tempPayload = verifyTempToken(tempToken);
+        } catch {
+          await otpService.enforceIpVerifyLimit(clientIp, 'LOGIN_DEVICE');
+          throw new InvalidOtpException('رمز التحقق المؤقت منتهي الصلاحية أو غير صالح');
+        }
+
+        const user = await findUserUniqueSafe(prisma, {
+          where: { id: tempPayload.userId },
+          include: { tenant: true },
+        });
+        if (!user || user.status !== 'ACTIVE') {
+          throw new InactiveUserException('المستخدم غير موجود أو غير نشط في النظام');
+        }
+        if (user.tenant?.isDeleted || user.tenant?.subscriptionStatus === 'SUSPENDED') {
+          throw new InactiveUserException('حساب الشبكة موقوف أو محذوف');
+        }
+
+        await orchestratedOtpService.verifyOtp({
+          requestId,
+          code,
+          expectedPurpose: 'LOGIN_DEVICE',
+          expectedUserId: user.id,
+          ip: clientIp,
+        });
+
+        const loginOutput = await verifyDeviceOtpUseCase.completeTrustedDeviceLogin({
+          user,
+          deviceFingerprint,
+          deviceLabel,
+          ip: clientIp,
+        });
+
+        return reply.status(200).send({ success: true, data: loginOutput });
+      }
+
+      if (effectivePurpose === 'PHONE_VERIFY') {
+        const authHeader = request.headers.authorization;
+        if (!authHeader || !authHeader.startsWith('Bearer ')) {
+          return reply.status(401).send({
+            success: false,
+            errorCode: 'UNAUTHORIZED',
+            errorMessage: 'المصادقة مطلوبة لتوثيق رقم الهاتف',
+          });
+        }
+        let jwtUser: { userId: string; tenantId: string; role: string };
+        try {
+          jwtUser = verifyToken(authHeader.slice(7).trim());
+        } catch {
+          return reply.status(401).send({
+            success: false,
+            errorCode: 'UNAUTHORIZED',
+            errorMessage: 'رمز الجلسة غير صالح أو منتهي الصلاحية',
+          });
+        }
+
+        const verified = await orchestratedOtpService.verifyOtp({
+          requestId,
+          code,
+          expectedPurpose: 'PHONE_VERIFY',
+          expectedUserId: jwtUser.userId,
+          ip: clientIp,
+        });
+
+        const verifiedPhone = verified.phoneE164;
+        if (!verifiedPhone) {
+          throw new InvalidPhoneException();
+        }
+        const phoneVerifiedAt = new Date();
+
+        await updateUserPhoneWithFallback(prisma, jwtUser.userId, {
+          phone: verifiedPhone,
+          phoneE164: verifiedPhone,
+          phoneVerifiedAt,
+        });
+
+        await auditLogger.log(
+          jwtUser.tenantId,
+          jwtUser.userId,
+          'UPDATE',
+          'User',
+          jwtUser.userId,
+          `Phone number verified via ${verified.channel} (${maskPhone(verifiedPhone) ?? '****'})`,
+          'SUCCESS'
+        );
+
+        return reply.status(200).send({
+          success: true,
+          data: {
+            phone: verifiedPhone,
+            phoneE164: verifiedPhone,
+            phoneMasked: maskPhone(verifiedPhone),
+            phoneVerifiedAt: phoneVerifiedAt.toISOString(),
+            channel: verified.channel,
+          },
+          message: 'تم توثيق رقم الهاتف بنجاح',
+        });
+      }
+
+      // PASSWORD_RESET
+      if (!newPassword || newPassword.length < 8) {
+        return reply.status(400).send({
+          success: false,
+          errorCode: 'VALIDATION_ERROR',
+          errorMessage: 'كلمة المرور الجديدة مطلوبة ويجب ألا تقل عن 8 أحرف',
+        });
+      }
+
+      const verified = await orchestratedOtpService.verifyOtp({
+        requestId,
+        code,
+        expectedPurpose: 'PASSWORD_RESET',
+        ip: clientIp,
+      });
+
+      if (!verified.userId) {
+        throw new InvalidOtpException();
+      }
+
+      const user = await findUserUniqueSafe(prisma, { where: { id: verified.userId } });
+      if (!user || user.status !== 'ACTIVE') {
+        throw new InvalidOtpException();
+      }
+
+      const newPasswordHash = await hashPassword(newPassword);
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { passwordHash: newPasswordHash },
+        select: { id: true },
+      });
+
+      await auditLogger.log(
+        user.tenantId,
+        user.id,
+        'UPDATE',
+        'User',
+        user.id,
+        `Password reset via orchestrated OTP (${verified.channel})`,
+        'SUCCESS'
+      );
 
       return reply.status(200).send({
         success: true,
         data: {
-          verified: true,
-          channel: OTP_CHANNELS.MSG91_WIDGET,
-          phoneMasked: maskPhone(result.normalizedPhoneE164 ?? null),
-          emailVerified: Boolean(result.normalizedEmail),
+          success: true,
+          message: 'تم إعادة تعيين كلمة المرور بنجاح. يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.',
         },
-        message: 'تم التحقق من رمز MSG91 بنجاح',
       });
     } catch (err: any) {
       if (trySendOtpError(err, reply)) {
         return;
       }
-      fastify.log.error(err, 'Unexpected otp/verify-widget-token error');
+      if (err instanceof InactiveUserException || err?.name === 'InactiveUserException') {
+        return reply.status(403).send({
+          success: false,
+          errorCode: 'ACCOUNT_INACTIVE',
+          errorMessage: err.message,
+        });
+      }
+      fastify.log.error(err, 'Unexpected /auth/otp/verify error');
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
-        errorMessage: 'حدث خطأ أثناء التحقق من رمز MSG91',
+        errorMessage: 'حدث خطأ أثناء التحقق من الرمز',
       });
     }
   });

@@ -21,13 +21,9 @@ export type LoginInputDto = z.infer<typeof loginSchema>;
 
 export const verifyDeviceOtpSchema = z.object({
   tempToken: z.string().min(1, 'رمز التحقق المؤقت مطلوب'),
-  otpCode: z.string().min(4, 'كود التحقق مطلوب').max(10, 'كود التحقق غير صالح').optional(),
-  widgetAccessToken: z.string().trim().min(10, 'رمز تحقق MSG91 غير صالح').max(4096).optional(),
+  otpCode: z.string().min(4, 'كود التحقق مطلوب').max(10, 'كود التحقق غير صالح'),
   deviceFingerprint: z.string().min(1, 'بصمة الجهاز مطلوبة'),
   deviceLabel: z.string().optional(),
-}).refine((data) => Boolean(data.otpCode?.trim() || data.widgetAccessToken?.trim()), {
-  message: 'كود التحقق أو رمز تحقق MSG91 مطلوب',
-  path: ['otpCode'],
 });
 
 export type VerifyDeviceOtpInputDto = z.infer<typeof verifyDeviceOtpSchema>;
@@ -40,12 +36,8 @@ export type ForgotPasswordInputDto = z.infer<typeof forgotPasswordSchema>;
 
 export const resetPasswordSchema = z.object({
   email: z.string().email('البريد الإلكتروني غير صالح'),
-  otpCode: z.string().length(6, 'كود التحقق يجب أن يتكون من 6 أرقام').optional(),
-  widgetAccessToken: z.string().trim().min(10, 'رمز تحقق MSG91 غير صالح').max(4096).optional(),
+  otpCode: z.string().length(6, 'كود التحقق يجب أن يتكون من 6 أرقام'),
   newPassword: z.string().min(8, 'كلمة المرور الجديدة يجب ألا تقل عن 8 أحرف'),
-}).refine((data) => Boolean(data.otpCode?.trim() || data.widgetAccessToken?.trim()), {
-  message: 'كود التحقق أو رمز تحقق MSG91 مطلوب',
-  path: ['otpCode'],
 });
 
 export type ResetPasswordInputDto = z.infer<typeof resetPasswordSchema>;
@@ -64,21 +56,32 @@ export const sendPhoneOtpSchema = z.object({
 export type SendPhoneOtpInputDto = z.infer<typeof sendPhoneOtpSchema>;
 
 export const verifyPhoneOtpSchema = z.object({
-  otpCode: z.string().trim().length(6, 'كود التحقق يجب أن يتكون من 6 أرقام').optional(),
-  widgetAccessToken: z.string().trim().min(10, 'رمز تحقق MSG91 غير صالح').max(4096).optional(),
+  otpCode: z.string().trim().length(6, 'كود التحقق يجب أن يتكون من 6 أرقام'),
   phone: z.string().trim().optional(),
-}).refine((data) => Boolean(data.otpCode?.trim() || data.widgetAccessToken?.trim()), {
-  message: 'كود التحقق أو رمز تحقق MSG91 مطلوب',
-  path: ['otpCode'],
 });
 
 export type VerifyPhoneOtpInputDto = z.infer<typeof verifyPhoneOtpSchema>;
 
-export const verifyWidgetTokenSchema = z.object({
-  accessToken: z.string().trim().min(10, 'رمز تحقق MSG91 غير صالح').max(4096),
-  purpose: z.enum(['REGISTER', 'PHONE_VERIFY', 'LOGIN_DEVICE', 'PASSWORD_RESET']).optional(),
+export const orchestratedOtpRequestSchema = z.object({
+  purpose: z.enum(['LOGIN_DEVICE', 'PHONE_VERIFY', 'PASSWORD_RESET']),
+  channel: z.enum(['EMAIL', 'WHATSAPP']),
+  tempToken: z.string().trim().min(1).optional(),
+  email: z.string().trim().email('البريد الإلكتروني غير صالح').optional(),
+  phone: z.string().trim().optional(),
+  locale: z.string().trim().optional(),
+  retryRequestId: z.string().trim().min(1).optional(),
 });
 
-export type VerifyWidgetTokenInputDto = z.infer<typeof verifyWidgetTokenSchema>;
+export type OrchestratedOtpRequestDto = z.infer<typeof orchestratedOtpRequestSchema>;
 
+export const orchestratedOtpVerifySchema = z.object({
+  requestId: z.string().trim().min(1, 'معرّف طلب التحقق مطلوب'),
+  code: z.string().trim().min(4, 'كود التحقق مطلوب').max(10, 'كود التحقق غير صالح'),
+  purpose: z.enum(['LOGIN_DEVICE', 'PHONE_VERIFY', 'PASSWORD_RESET']).optional(),
+  tempToken: z.string().trim().min(1).optional(),
+  deviceFingerprint: z.string().trim().min(1).optional(),
+  deviceLabel: z.string().trim().optional(),
+  newPassword: z.string().min(8, 'كلمة المرور الجديدة يجب ألا تقل عن 8 أحرف').optional(),
+});
 
+export type OrchestratedOtpVerifyDto = z.infer<typeof orchestratedOtpVerifySchema>;

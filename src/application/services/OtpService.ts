@@ -577,9 +577,7 @@ export class OtpService {
 
   private canAttemptSms(input: IssueOtpInput): boolean {
     if (input.preferredMode === OTP_DELIVERY_MODES.EMAIL) return false;
-    const smsAllowed =
-      input.preferredMode === OTP_DELIVERY_MODES.SMS || isSmsOtpEnabled();
-    if (!smsAllowed) return false;
+    if (!isSmsOtpEnabled()) return false;
     if (!input.phoneE164 || !toMsg91Mobiles(input.phoneE164)) return false;
     if (input.purpose === 'REGISTER' || input.purpose === 'PHONE_VERIFY') {
       return true;
