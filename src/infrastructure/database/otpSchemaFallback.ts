@@ -5,7 +5,24 @@
 //              or tables have not yet been migrated on an older database.
 // ============================================================================
 
-import type { PrismaClient } from '@prisma/client';
+import type { PrismaClient } from '@prisma/client/wasm.js';
+
+export const USER_LEGACY_SELECT = {
+  id: true,
+  tenantId: true,
+  username: true,
+  email: true,
+  passwordHash: true,
+  fullName: true,
+  phone: true,
+  avatarUrl: true,
+  role: true,
+  status: true,
+  lastLoginAt: true,
+  lastLoginIp: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
 
 /**
  * Returns true if the Prisma/Postgres error indicates an unmigrated column or table
@@ -19,9 +36,10 @@ export function isMissingOtpSchemaError(error: unknown): boolean {
     return true;
   }
   const msg = typeof err.message === 'string' ? err.message : '';
+  if (/does not exist in the current database/i.test(msg)) return true;
+  if (/does not exist/i.test(msg) && /(column|relation|table)/i.test(msg)) return true;
+  if (/Unknown (arg|field)/i.test(msg)) return true;
   return (
-    msg.includes('does not exist in the current database') ||
-    msg.includes('does not exist') ||
     msg.includes('phoneE164') ||
     msg.includes('phoneVerifiedAt') ||
     msg.includes('lockedUntil') ||
@@ -50,12 +68,111 @@ export async function withOtpSchemaFallback<T>(
 }
 
 /**
+ * Probes whether the optional User OTP columns (`phoneE164`, `phoneVerifiedAt`) exist.
+ * Must be called BEFORE entering a PostgreSQL $transaction to avoid 25P02 aborted-tx errors.
+ */
+export async function hasUserOtpColumns(prisma: PrismaClient): Promise<boolean> {
+  try {
+    await (prisma.user as any).findFirst({
+      select: { id: true, phoneE164: true, phoneVerifiedAt: true },
+    });
+    return true;
+  } catch (err) {
+    if (isMissingOtpSchemaError(err)) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+export async function findUserUniqueSafe(
+  prisma: PrismaClient,
+  args: { where: any; include?: any }
+): Promise<any | null> {
+  return withOtpSchemaFallback(
+    async () => (prisma.user as any).findUnique(args),
+    async () => {
+      const select: Record<string, any> = { ...USER_LEGACY_SELECT };
+      if (args.include) {
+        Object.assign(select, args.include);
+      }
+      return (prisma.user as any).findUnique({
+        where: args.where,
+        select,
+      });
+    }
+  );
+}
+
+export async function findUserFirstSafe(
+  prisma: PrismaClient,
+  args: { where?: any; include?: any; orderBy?: any }
+): Promise<any | null> {
+  return withOtpSchemaFallback(
+    async () => (prisma.user as any).findFirst(args),
+    async () => {
+      const select: Record<string, any> = { ...USER_LEGACY_SELECT };
+      if (args.include) {
+        Object.assign(select, args.include);
+      }
+      const { include: _inc, ...rest } = args;
+      return (prisma.user as any).findFirst({
+        ...rest,
+        select,
+      });
+    }
+  );
+}
+
+export async function findUsersManySafe(
+  prisma: PrismaClient,
+  args: { where?: any; orderBy?: any; include?: any }
+): Promise<any[]> {
+  return withOtpSchemaFallback(
+    async () => (prisma.user as any).findMany(args),
+    async () => {
+      const select: Record<string, any> = { ...USER_LEGACY_SELECT };
+      if (args.include) {
+        Object.assign(select, args.include);
+      }
+      const { include: _inc, ...rest } = args;
+      return (prisma.user as any).findMany({
+        ...rest,
+        select,
+      });
+    }
+  );
+}
+
+export async function updateUserSafe(
+  prisma: PrismaClient,
+  args: { where: any; data: Record<string, any>; include?: any }
+): Promise<any> {
+  return withOtpSchemaFallback(
+    async () => (prisma.user as any).update(args),
+    async () => {
+      const { phoneE164: _e164, phoneVerifiedAt: _verified, ...legacyData } = args.data;
+      const select: Record<string, any> = { ...USER_LEGACY_SELECT };
+      if (args.include) {
+        Object.assign(select, args.include);
+      }
+      return (prisma.user as any).update({
+        where: args.where,
+        data: legacyData,
+        select,
+      });
+    }
+  );
+}
+
+/**
  * Safe user creation data builder that strips phoneE164 / phoneVerifiedAt if
  * the users table hasn't been migrated yet.
  */
 export async function createUserWithOtpFallback<T>(
   prisma: PrismaClient,
   data: {
+    id?: string;
     tenantId: string;
     username: string;
     email: string | null;
@@ -64,18 +181,30 @@ export async function createUserWithOtpFallback<T>(
     phone: string | null;
     phoneE164?: string | null;
     phoneVerifiedAt?: Date | null;
-    role: 'SUPER_ADMIN' | 'TENANT_ADMIN' | 'OPERATOR';
+    role: 'SUPER_ADMIN' | 'TENANT_ADMIN' | 'OPERATOR' | 'RESELLER' | 'ACCOUNTANT';
     status: 'ACTIVE' | 'INACTIVE' | 'SUSPENDED';
   },
-  tx?: Omit<PrismaClient, '$connect' | '$disconnect' | '$on' | '$transaction' | '$use' | '$extends'>
+  tx?: any,
+  userOtpColsAvailable?: boolean
 ): Promise<T> {
   const client = tx ?? prisma;
+  if (userOtpColsAvailable === false) {
+    const { phoneE164: _e164, phoneVerifiedAt: _verified, ...legacyData } = data;
+    return (await client.user.create({
+      data: legacyData as any,
+      select: USER_LEGACY_SELECT,
+    })) as T;
+  }
+
   try {
     return (await client.user.create({ data: data as any })) as T;
   } catch (err) {
     if (!isMissingOtpSchemaError(err)) throw err;
     const { phoneE164: _e164, phoneVerifiedAt: _verified, ...legacyData } = data;
-    return (await client.user.create({ data: legacyData as any })) as T;
+    return (await client.user.create({
+      data: legacyData as any,
+      select: USER_LEGACY_SELECT,
+    })) as T;
   }
 }
 
@@ -98,6 +227,7 @@ export async function updateUserPhoneWithFallback(
       await prisma.user.update({
         where: { id: userId },
         data: { phone: data.phone },
+        select: { id: true },
       });
     }
   }
