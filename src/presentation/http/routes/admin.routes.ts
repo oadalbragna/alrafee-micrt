@@ -56,9 +56,16 @@ import { UpdatePlatformSettingsUseCase } from '../../../application/use-cases/se
 import { SendNotificationUseCase } from '../../../application/use-cases/notifications/SendNotificationUseCase.js';
 import { ConflictException } from '../../../domain/exceptions/ConflictException.js';
 import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
+import { OtpConfigService } from '../../../application/services/OtpConfigService.js';
+import { OrchestratedOtpService } from '../../../application/services/OrchestratedOtpService.js';
+import {
+  defaultMsg91WidgetClient,
+  type IMsg91WidgetClient,
+} from '../../../infrastructure/otp/Msg91WidgetClient.js';
 
 export interface AdminRoutesOptions {
   exchangeRateService?: IExchangeRateService | undefined;
+  msg91WidgetClient?: IMsg91WidgetClient | undefined;
 }
 
 export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (
@@ -66,6 +73,12 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (
   opts?: AdminRoutesOptions
 ): Promise<void> => {
   const exchangeRateService = opts?.exchangeRateService ?? defaultExchangeRateService;
+  const msg91WidgetClient = opts?.msg91WidgetClient ?? defaultMsg91WidgetClient;
+  const otpConfigService = new OtpConfigService(prisma);
+  const orchestratedOtpService = new OrchestratedOtpService(prisma, {
+    configService: otpConfigService,
+    widgetClient: msg91WidgetClient,
+  });
   // 1. Authenticate user JWT
   fastify.addHook('preHandler', authMiddleware);
 
@@ -1461,6 +1474,278 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (
         success: false,
         errorCode: 'INTERNAL_ERROR',
         errorMessage: 'فشل حذف وسيلة الدفع',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // 17. SUPER ADMIN OTP & MSG91 ORCHESTRATION MANAGEMENT
+  //     (All routes strictly protected by authMiddleware + requireSuperAdmin;
+  //      AuditLog entries NEVER include secret values or unmasked phone numbers)
+  // --------------------------------------------------------------------------
+
+  // 17a. PATCH /api/v1/admin/otp/msg91-config (Write-only encrypted credentials)
+  fastify.patch('/otp/msg91-config', async (request: any, reply) => {
+    try {
+      const { userId, tenantId } = request.user!;
+      const body = (request.body as Record<string, unknown>) || {};
+
+      if (
+        body.authKey === undefined &&
+        body.widgetId === undefined &&
+        body.tokenAuth === undefined
+      ) {
+        return reply.status(400).send({
+          success: false,
+          errorCode: 'VALIDATION_ERROR',
+          errorMessage: 'يجب تقديم حقل واحد على الأقل للتحديث (authKey, widgetId, tokenAuth)',
+        });
+      }
+
+      if (
+        (body.authKey !== undefined && typeof body.authKey !== 'string') ||
+        (body.widgetId !== undefined && typeof body.widgetId !== 'string') ||
+        (body.tokenAuth !== undefined && typeof body.tokenAuth !== 'string')
+      ) {
+        return reply.status(400).send({
+          success: false,
+          errorCode: 'VALIDATION_ERROR',
+          errorMessage: 'قيم إعدادات MSG91 يجب أن تكون نصية',
+        });
+      }
+
+      const meta = await otpConfigService.saveMsg91Config({
+        authKey: body.authKey as string | undefined,
+        widgetId: body.widgetId as string | undefined,
+        tokenAuth: body.tokenAuth as string | undefined,
+        adminUserId: userId,
+      });
+
+      const updatedFields = [
+        body.authKey !== undefined ? 'authKey' : null,
+        body.widgetId !== undefined ? 'widgetId' : null,
+        body.tokenAuth !== undefined ? 'tokenAuth' : null,
+      ]
+        .filter(Boolean)
+        .join(', ');
+
+      await defaultAuditLogger.log(
+        tenantId,
+        userId,
+        'UPDATE',
+        'PlatformSettings',
+        'msg91-config',
+        `Updated MSG91 OTP config fields (${updatedFields}); configured=${meta.configured}`,
+        'SUCCESS'
+      );
+
+      // Write-only: NEVER return plaintext secrets, only configured/last4/updatedAt
+      return reply.status(200).send({
+        success: true,
+        data: {
+          configured: meta.configured,
+          authKeyLast4: meta.authKeyLast4,
+          widgetIdLast4: meta.widgetIdLast4,
+          tokenAuthLast4: meta.tokenAuthLast4,
+          source: meta.source,
+          updatedAt: meta.updatedAt,
+        },
+        message: 'تم حفظ إعدادات MSG91 المشفّرة بنجاح',
+      });
+    } catch (err: any) {
+      return reply.status(400).send({
+        success: false,
+        errorCode: 'UPDATE_MSG91_CONFIG_FAILED',
+        errorMessage: prismaErrorHandler(err, 'فشل حفظ إعدادات MSG91'),
+      });
+    }
+  });
+
+  // 17b. POST /api/v1/admin/otp/msg91-test (Read-only getWidgetProcess check; sends NO OTP)
+  fastify.post('/otp/msg91-test', async (request: any, reply) => {
+    try {
+      const { userId, tenantId } = request.user!;
+      const { credentials, configured, meta } = await otpConfigService.resolveCredentials();
+
+      if (!configured || !credentials) {
+        return reply.status(400).send({
+          success: false,
+          errorCode: 'MSG91_NOT_CONFIGURED',
+          errorMessage: 'إعدادات MSG91 غير مكتملة (يلزم authKey وwidgetId وtokenAuth)',
+          data: {
+            ok: false,
+            configured: false,
+            authKeyLast4: meta.authKeyLast4,
+            widgetIdLast4: meta.widgetIdLast4,
+            tokenAuthLast4: meta.tokenAuthLast4,
+          },
+        });
+      }
+
+      const testRes = await msg91WidgetClient.getWidgetProcess({
+        credentials: {
+          widgetId: credentials.widgetId,
+          tokenAuth: credentials.tokenAuth,
+        },
+      });
+
+      await defaultAuditLogger.log(
+        tenantId,
+        userId,
+        'UPDATE',
+        'PlatformSettings',
+        'msg91-test',
+        `MSG91 getWidgetProcess test: ok=${testRes.ok}${testRes.error ? ` error=${testRes.error}` : ''}`,
+        testRes.ok ? 'SUCCESS' : 'FAILURE'
+      );
+
+      return reply.status(testRes.ok ? 200 : 502).send({
+        success: testRes.ok,
+        data: {
+          ok: testRes.ok,
+          configured: true,
+          statusCode: testRes.statusCode ?? null,
+          ...(testRes.error ? { errorCode: testRes.error } : {}),
+        },
+        message: testRes.ok
+          ? 'نجح فحص الاتصال بـ MSG91 Widget (getWidgetProcess)'
+          : 'فشل فحص الاتصال بـ MSG91 Widget',
+      });
+    } catch (err: any) {
+      return reply.status(500).send({
+        success: false,
+        errorCode: 'MSG91_TEST_FAILED',
+        errorMessage: prismaErrorHandler(err, 'فشل اختبار إعدادات MSG91'),
+      });
+    }
+  });
+
+  // 17c. GET /api/v1/admin/otp/policy
+  fastify.get('/otp/policy', async (_request, reply) => {
+    try {
+      const [policy, status, credInfo] = await Promise.all([
+        otpConfigService.getOtpPolicy(),
+        otpConfigService.getEffectiveChannelStatus(),
+        otpConfigService.resolveCredentials(),
+      ]);
+
+      return reply.status(200).send({
+        success: true,
+        data: {
+          otpChannelMode: status.otpChannelMode,
+          whatsappEnabled: status.whatsappEnabled,
+          availableChannels: status.availableChannels,
+          msg91: {
+            configured: credInfo.meta.configured,
+            authKeyLast4: credInfo.meta.authKeyLast4,
+            widgetIdLast4: credInfo.meta.widgetIdLast4,
+            tokenAuthLast4: credInfo.meta.tokenAuthLast4,
+            source: credInfo.meta.source,
+            updatedAt: credInfo.meta.updatedAt,
+          },
+          policy,
+        },
+      });
+    } catch (err: any) {
+      return reply.status(500).send({
+        success: false,
+        errorCode: 'INTERNAL_ERROR',
+        errorMessage: prismaErrorHandler(err, 'فشل جلب سياسة OTP'),
+      });
+    }
+  });
+
+  // 17d. PATCH /api/v1/admin/otp/policy
+  fastify.patch('/otp/policy', async (request: any, reply) => {
+    try {
+      const { userId, tenantId } = request.user!;
+      const updatedPolicy = await otpConfigService.saveOtpPolicy(request.body ?? {});
+
+      await defaultAuditLogger.log(
+        tenantId,
+        userId,
+        'UPDATE',
+        'PlatformSettings',
+        'otp-policy',
+        `Updated OTP policy (waSendsPerWindow=${updatedPolicy.waSendsPerWindow}, waWindowMinutes=${updatedPolicy.waWindowMinutes}, waBlockMinutes=${updatedPolicy.waBlockMinutes}, waStrikesToLock=${updatedPolicy.waStrikesToLock}, waDailyCap=${updatedPolicy.waDailyCap}, lockBoth=${updatedPolicy.lockBoth})`,
+        'SUCCESS'
+      );
+
+      return reply.status(200).send({
+        success: true,
+        data: updatedPolicy,
+        message: 'تم تحديث سياسة OTP بنجاح',
+      });
+    } catch (err: any) {
+      return reply.status(400).send({
+        success: false,
+        errorCode: 'UPDATE_OTP_POLICY_FAILED',
+        errorMessage: prismaErrorHandler(err, 'فشل تحديث سياسة OTP'),
+      });
+    }
+  });
+
+  // 17e. GET /api/v1/admin/otp/usage (today, month, daily cap)
+  fastify.get('/otp/usage', async (_request, reply) => {
+    try {
+      const usage = await orchestratedOtpService.getUsageStats();
+      return reply.status(200).send({
+        success: true,
+        data: usage,
+      });
+    } catch (err: any) {
+      return reply.status(500).send({
+        success: false,
+        errorCode: 'INTERNAL_ERROR',
+        errorMessage: prismaErrorHandler(err, 'فشل جلب إحصائيات استهلاك OTP'),
+      });
+    }
+  });
+
+  // 17f. GET /api/v1/admin/otp/locks (masked phone numbers only)
+  fastify.get('/otp/locks', async (_request, reply) => {
+    try {
+      const locks = await orchestratedOtpService.listWhatsappLocks();
+      return reply.status(200).send({
+        success: true,
+        data: locks,
+      });
+    } catch (err: any) {
+      return reply.status(500).send({
+        success: false,
+        errorCode: 'INTERNAL_ERROR',
+        errorMessage: prismaErrorHandler(err, 'فشل جلب قائمة الأرقام المقفلة'),
+      });
+    }
+  });
+
+  // 17g. POST /api/v1/admin/otp/locks/:id/unlock (masked phone in response & AuditLog)
+  fastify.post('/otp/locks/:id/unlock', async (request: any, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      const { userId, tenantId } = request.user!;
+      const unlocked = await orchestratedOtpService.unlockWhatsappState(id, userId);
+
+      await defaultAuditLogger.log(
+        tenantId,
+        userId,
+        'UPDATE',
+        'OtpWhatsappState',
+        unlocked.id,
+        `Unlocked WhatsApp OTP lock for ${unlocked.phoneMasked}`,
+        'SUCCESS'
+      );
+
+      return reply.status(200).send({
+        success: true,
+        data: unlocked,
+        message: 'تم فك قفل الواتساب لهذا الرقم بنجاح',
+      });
+    } catch (err: any) {
+      return reply.status(404).send({
+        success: false,
+        errorCode: 'OTP_LOCK_NOT_FOUND',
+        errorMessage: prismaErrorHandler(err, 'تعذر العثور على سجل القفل'),
       });
     }
   });

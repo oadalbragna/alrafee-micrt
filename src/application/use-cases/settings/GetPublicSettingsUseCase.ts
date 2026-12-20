@@ -10,15 +10,11 @@ import { findFirstPlatformSettingsSafe } from '../../../infrastructure/database/
 import { isPhoneRequiredOnRegister } from '../auth/RegisterTenantUseCase.js';
 import { isSmsOtpEnabled } from '../../services/OtpService.js';
 import {
-  isWidgetDeliveryMode,
   normalizeOtpDeliveryMode,
   OTP_DELIVERY_MODES,
   type OtpDeliveryMode,
 } from '../../interfaces/IOtpProvider.js';
-import {
-  getMsg91WidgetEnvConfig,
-  type Msg91WidgetPublicConfig,
-} from '../../../infrastructure/otp/Msg91WidgetVerifier.js';
+import { OtpConfigService } from '../../services/OtpConfigService.js';
 
 export interface PublicUpdateConfig {
   latestVersionCode: number;
@@ -48,20 +44,20 @@ export interface PublicSettingsOutput {
   phoneRequiredOnRegister: boolean;
   smsOtpEnabled: boolean;
   otpChannelMode: OtpDeliveryMode;
-  msg91Widget: Msg91WidgetPublicConfig;
+  availableChannels: Array<'EMAIL' | 'WHATSAPP'>;
+  whatsappEnabled: boolean;
 }
 
 /**
  * Resolves the effective OTP delivery mode from PlatformSettings.otpChannelMode,
- * falling back to SMS when OTP_SMS_ENABLED=true or EMAIL otherwise.
+ * defaulting to EMAIL when absent.
  */
 export async function resolveEffectiveOtpDeliveryMode(
   prisma: PrismaClient = defaultPrisma
 ): Promise<OtpDeliveryMode> {
   const settings = await findFirstPlatformSettingsSafe(prisma);
   const dbMode = normalizeOtpDeliveryMode((settings as any)?.otpChannelMode);
-  if (dbMode) return dbMode;
-  return isSmsOtpEnabled() ? OTP_DELIVERY_MODES.SMS : OTP_DELIVERY_MODES.EMAIL;
+  return dbMode ?? OTP_DELIVERY_MODES.EMAIL;
 }
 
 export const DEFAULT_UPDATE_CONFIG: PublicUpdateConfig = {
@@ -155,23 +151,10 @@ export class GetPublicSettingsUseCase {
         : DEFAULT_MAINTENANCE_CONFIG.expectedEndAt,
     };
 
-    const dbOtpMode = normalizeOtpDeliveryMode((settings as any)?.otpChannelMode);
-    const otpChannelMode: OtpDeliveryMode =
-      dbOtpMode ?? (isSmsOtpEnabled() ? OTP_DELIVERY_MODES.SMS : OTP_DELIVERY_MODES.EMAIL);
-    const widgetEnv = getMsg91WidgetEnvConfig();
-    const widgetActive = isWidgetDeliveryMode(otpChannelMode) && widgetEnv.configured;
-    const msg91Widget: Msg91WidgetPublicConfig = widgetActive
-      ? {
-          enabled: true,
-          widgetId: widgetEnv.widgetId,
-          tokenAuth: widgetEnv.tokenAuth,
-        }
-      : {
-          enabled: false,
-          widgetId: null,
-          tokenAuth: null,
-        };
+    const configService = new OtpConfigService(this.prisma);
+    const channelStatus = await configService.getEffectiveChannelStatus();
 
+    // NEVER expose widgetId, tokenAuth, authKey, or any secret on /settings/public
     return {
       id: settings.id,
       supportEmail: settings.supportEmail,
@@ -183,9 +166,10 @@ export class GetPublicSettingsUseCase {
       update,
       maintenance,
       phoneRequiredOnRegister: isPhoneRequiredOnRegister(),
-      smsOtpEnabled: isSmsOtpEnabled() || dbOtpMode === OTP_DELIVERY_MODES.SMS,
-      otpChannelMode,
-      msg91Widget,
+      smsOtpEnabled: isSmsOtpEnabled(),
+      otpChannelMode: channelStatus.otpChannelMode,
+      availableChannels: channelStatus.availableChannels,
+      whatsappEnabled: channelStatus.whatsappEnabled,
     };
   }
 }

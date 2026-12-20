@@ -21,7 +21,9 @@ import {
   isMissingColumnError,
   PLATFORM_SETTINGS_BASE_SELECT,
   PLATFORM_SETTINGS_LEGACY_WITH_JSON_SELECT,
+  PLATFORM_SETTINGS_WITH_OTP_MODE_SELECT,
   PLATFORM_SETTINGS_WITH_USDT_SELECT,
+  stripOrchestratedOtpSettingsFields,
   stripOtpChannelModeField,
   stripUsdtSettingsFields,
 } from '../../../infrastructure/database/usdtSchemaFallback.js';
@@ -30,7 +32,6 @@ import {
   OTP_DELIVERY_MODES,
   type OtpDeliveryMode,
 } from '../../interfaces/IOtpProvider.js';
-import { isSmsOtpEnabled } from '../../services/OtpService.js';
 import { ExchangeRateMode } from '../../interfaces/IExchangeRateService.js';
 import {
   MAX_REASONABLE_USDT_SDG_RATE,
@@ -163,7 +164,7 @@ export class UpdatePlatformSettingsUseCase {
       const parsed = normalizeOtpDeliveryMode(data.otpChannelMode);
       if (!parsed) {
         throw new Error(
-          'قناة إرسال رمز التحقق (otpChannelMode) يجب أن تكون EMAIL أو SMS أو WHATSAPP أو MSG91_WIDGET'
+          'قناة إرسال رمز التحقق (otpChannelMode) يجب أن تكون EMAIL أو WHATSAPP أو USER_CHOICE'
         );
       }
       normalizedOtpMode = parsed;
@@ -276,40 +277,49 @@ export class UpdatePlatformSettingsUseCase {
       });
     } catch (err) {
       if (!isMissingColumnError(err)) throw err;
-      if (normalizedOtpMode !== undefined) {
-        throw new Error('عمود قناة إرسال رمز التحقق (otpChannelMode) غير مضاف في قاعدة البيانات بعد');
-      }
-      // Try stripping only otpChannelMode first (when USDT columns exist but otpChannelMode does not)
+      // Try with otpChannelMode but without newer orchestrated OTP columns
       try {
         updated = await (this.prisma.platformSettings as any).update({
           where: { id: currentSettings.id },
-          data: stripOtpChannelModeField(updateData),
-          select: PLATFORM_SETTINGS_WITH_USDT_SELECT,
+          data: stripOrchestratedOtpSettingsFields(updateData),
+          select: PLATFORM_SETTINGS_WITH_OTP_MODE_SELECT,
         });
-      } catch (errUsdt) {
-        if (!isMissingColumnError(errUsdt)) throw errUsdt;
-        if (hasUsdtFieldsRequested) {
-          throw new Error('أعمدة تسعير USDT غير مضافة في قاعدة البيانات بعد');
+      } catch (errOtpMode) {
+        if (!isMissingColumnError(errOtpMode)) throw errOtpMode;
+        if (normalizedOtpMode !== undefined) {
+          throw new Error('عمود قناة إرسال رمز التحقق (otpChannelMode) غير مضاف في قاعدة البيانات بعد');
         }
-        // Fallback if update/maintenance/usdt columns do not exist in DB yet
-        const safeData = stripUsdtSettingsFields(updateData);
+        // Try stripping otpChannelMode too (when USDT columns exist but otpChannelMode does not)
         try {
           updated = await (this.prisma.platformSettings as any).update({
             where: { id: currentSettings.id },
-            data: safeData,
-            select: PLATFORM_SETTINGS_LEGACY_WITH_JSON_SELECT,
+            data: stripOtpChannelModeField(updateData),
+            select: PLATFORM_SETTINGS_WITH_USDT_SELECT,
           });
-        } catch (err2) {
-          if (!isMissingColumnError(err2)) throw err2;
-          delete safeData.update;
-          delete safeData.maintenance;
-          updated = await (this.prisma.platformSettings as any).update({
-            where: { id: currentSettings.id },
-            data: safeData,
-            select: PLATFORM_SETTINGS_BASE_SELECT,
-          });
-          if (updateData.update) updated.update = updateData.update;
-          if (updateData.maintenance) updated.maintenance = updateData.maintenance;
+        } catch (errUsdt) {
+          if (!isMissingColumnError(errUsdt)) throw errUsdt;
+          if (hasUsdtFieldsRequested) {
+            throw new Error('أعمدة تسعير USDT غير مضافة في قاعدة البيانات بعد');
+          }
+          const safeData = stripUsdtSettingsFields(updateData);
+          try {
+            updated = await (this.prisma.platformSettings as any).update({
+              where: { id: currentSettings.id },
+              data: safeData,
+              select: PLATFORM_SETTINGS_LEGACY_WITH_JSON_SELECT,
+            });
+          } catch (err2) {
+            if (!isMissingColumnError(err2)) throw err2;
+            delete safeData.update;
+            delete safeData.maintenance;
+            updated = await (this.prisma.platformSettings as any).update({
+              where: { id: currentSettings.id },
+              data: safeData,
+              select: PLATFORM_SETTINGS_BASE_SELECT,
+            });
+            if (updateData.update) updated.update = updateData.update;
+            if (updateData.maintenance) updated.maintenance = updateData.maintenance;
+          }
         }
       }
     }
@@ -412,7 +422,7 @@ export class UpdatePlatformSettingsUseCase {
       usdtRateUpdatedAt: (updated as any).usdtRateUpdatedAt ?? null,
       otpChannelMode:
         normalizeOtpDeliveryMode((updated as any).otpChannelMode) ??
-        (isSmsOtpEnabled() ? OTP_DELIVERY_MODES.SMS : OTP_DELIVERY_MODES.EMAIL),
+        OTP_DELIVERY_MODES.EMAIL,
       updatedAt: updated.updatedAt,
       message: 'تم تحديث إعدادات المنصة بنجاح',
     };
