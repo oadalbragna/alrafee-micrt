@@ -7,6 +7,8 @@
 import { PrismaClient } from '@prisma/client/wasm.js';
 import { prisma as defaultPrisma } from '../../../infrastructure/database/prisma.js';
 import { findFirstPlatformSettingsSafe } from '../../../infrastructure/database/usdtSchemaFallback.js';
+import { isPhoneRequiredOnRegister } from '../auth/RegisterTenantUseCase.js';
+import { isSmsOtpEnabled } from '../../services/OtpService.js';
 
 export interface PublicUpdateConfig {
   latestVersionCode: number;
@@ -33,6 +35,8 @@ export interface PublicSettingsOutput {
   updatedAt: Date;
   update: PublicUpdateConfig;
   maintenance: PublicMaintenanceConfig;
+  phoneRequiredOnRegister: boolean;
+  smsOtpEnabled: boolean;
 }
 
 export const DEFAULT_UPDATE_CONFIG: PublicUpdateConfig = {
@@ -136,6 +140,8 @@ export class GetPublicSettingsUseCase {
       updatedAt: settings.updatedAt,
       update,
       maintenance,
+      phoneRequiredOnRegister: isPhoneRequiredOnRegister(),
+      smsOtpEnabled: isSmsOtpEnabled(),
     };
   }
 }

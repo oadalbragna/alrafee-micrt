@@ -19,7 +19,7 @@ import {
 } from '../../../infrastructure/database/otpSchemaFallback.js';
 
 export function isPhoneRequiredOnRegister(): boolean {
-  return process.env.REQUIRE_PHONE_ON_REGISTER !== 'false';
+  return process.env.REQUIRE_PHONE_ON_REGISTER === 'true';
 }
 
 export interface RegisterTenantInput {
@@ -70,7 +70,7 @@ export class RegisterTenantUseCase {
     const trimmedEmail = input.email.trim().toLowerCase();
     const rawPhone = input.phone?.trim() || '';
 
-    // 0. Phone validation & E.164 normalization (default required via REQUIRE_PHONE_ON_REGISTER=true)
+    // 0. Phone validation & E.164 normalization (optional by default until REQUIRE_PHONE_ON_REGISTER=true)
     let normalizedPhone: string | null = null;
     if (!rawPhone) {
       if (isPhoneRequiredOnRegister()) {

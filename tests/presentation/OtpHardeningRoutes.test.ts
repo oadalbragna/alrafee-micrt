@@ -739,10 +739,11 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
   // --------------------------------------------------------------------------
   // 6. Registration Phone Normalization (REQUIRE_PHONE_ON_REGISTER)
   // --------------------------------------------------------------------------
-  it('9. normalizes phone on /auth/register, rejects invalid/missing phone when REQUIRE_PHONE_ON_REGISTER=true, and allows missing when false', async () => {
+  it('9. normalizes phone on /auth/register, rejects invalid/missing phone when REQUIRE_PHONE_ON_REGISTER=true, and allows missing by default (false)', async () => {
     const ts = Date.now();
 
-    // Default REQUIRE_PHONE_ON_REGISTER=true -> missing phone rejected with 400 INVALID_PHONE
+    // Explicitly enable REQUIRE_PHONE_ON_REGISTER=true -> missing phone rejected with 400 INVALID_PHONE
+    process.env.REQUIRE_PHONE_ON_REGISTER = 'true';
     const missingRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/register',
