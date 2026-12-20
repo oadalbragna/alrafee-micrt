@@ -4,10 +4,15 @@
 // ============================================================================
 
 import type { IEmailService } from '../email/EmailService.js';
-import type { IOtpProvider, OtpPurpose, OtpSendResult } from '../../application/interfaces/IOtpProvider.js';
+import {
+  OTP_CHANNELS,
+  type IOtpProvider,
+  type OtpPurpose,
+  type OtpSendResult,
+} from '../../application/interfaces/IOtpProvider.js';
 
 export class EmailOtpProvider implements IOtpProvider {
-  public readonly channel = 'EMAIL' as const;
+  public readonly channel = OTP_CHANNELS.EMAIL;
 
   constructor(private readonly emailService: IEmailService) {}
 
@@ -32,10 +37,10 @@ export class EmailOtpProvider implements IOtpProvider {
       }
 
       return { ok: true, providerRef: 'smtp-email' };
-    } catch (err: any) {
+    } catch {
       return {
         ok: false,
-        error: err?.message ? String(err.message) : 'EMAIL_SEND_EXCEPTION',
+        error: 'EMAIL_SEND_EXCEPTION',
       };
     }
   }

@@ -43,6 +43,7 @@ export function isMissingOtpSchemaError(error: unknown): boolean {
     msg.includes('phoneE164') ||
     msg.includes('phoneVerifiedAt') ||
     msg.includes('lockedUntil') ||
+    msg.includes('errorCode') ||
     msg.includes('otp_events') ||
     msg.includes('otp_daily_quotas') ||
     msg.includes('phone_verification_otps')

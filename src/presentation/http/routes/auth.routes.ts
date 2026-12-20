@@ -23,6 +23,7 @@ import { RegisterTenantUseCase } from '../../../application/use-cases/auth/Regis
 import { RequestPasswordResetUseCase } from '../../../application/use-cases/auth/RequestPasswordResetUseCase.js';
 import { ResetPasswordWithOtpUseCase } from '../../../application/use-cases/auth/ResetPasswordWithOtpUseCase.js';
 import { DeleteOwnAccountUseCase, ForbiddenAccountDeletionException } from '../../../application/use-cases/auth/DeleteOwnAccountUseCase.js';
+import { OTP_CHANNELS } from '../../../application/interfaces/IOtpProvider.js';
 import { OtpService } from '../../../application/services/OtpService.js';
 import { PrismaUserRepository } from '../../../infrastructure/database/repositories/PrismaUserRepository.js';
 import { AuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
@@ -463,8 +464,8 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         success: true,
         channel: otpResult.channel,
         message:
-          otpResult.channel === 'WHATSAPP'
-            ? 'تم إرسال رمز تحقق جديد عبر واتساب بنجاح'
+          otpResult.channel === OTP_CHANNELS.SMS
+            ? 'تم إرسال رمز تحقق جديد عبر رسالة نصية (SMS) بنجاح'
             : 'تم إرسال رمز تحقق جديد إلى بريدك الإلكتروني بنجاح',
       });
     } catch (err: any) {
@@ -536,8 +537,8 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
           expiresAt: otpResult.expiresAt.toISOString(),
         },
         message:
-          otpResult.channel === 'WHATSAPP'
-            ? 'تم إرسال رمز توثيق الهاتف عبر واتساب بنجاح'
+          otpResult.channel === OTP_CHANNELS.SMS
+            ? 'تم إرسال رمز توثيق الهاتف عبر رسالة نصية (SMS) بنجاح'
             : 'تم إرسال رمز توثيق الهاتف إلى بريدك الإلكتروني بنجاح',
       });
     } catch (err: any) {

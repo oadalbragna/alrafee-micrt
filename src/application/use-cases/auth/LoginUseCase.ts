@@ -19,7 +19,7 @@ import { getMaintenanceConfig } from '../../../presentation/http/middlewares/mai
 import { OtpService } from '../../services/OtpService.js';
 import { EmailOtpProvider } from '../../../infrastructure/otp/EmailOtpProvider.js';
 import { maskPhone } from '../../../domain/utils/phoneNormalizer.js';
-import type { OtpChannel } from '../../interfaces/IOtpProvider.js';
+import { OTP_CHANNELS, type OtpChannel } from '../../interfaces/IOtpProvider.js';
 
 export interface LoginInput {
   identifier?: string | undefined;
@@ -217,10 +217,10 @@ export class LoginUseCase {
           tempToken,
           channel: otpResult.channel,
           emailMasked: maskEmail(user.email),
-          ...(otpResult.channel === 'WHATSAPP' ? { phoneMasked: maskPhone(user.phoneE164) } : {}),
+          ...(otpResult.channel === OTP_CHANNELS.SMS ? { phoneMasked: maskPhone(user.phoneE164) } : {}),
           message:
-            otpResult.channel === 'WHATSAPP'
-              ? 'تم إرسال كود تحقق عبر واتساب لأن هذا جهاز جديد'
+            otpResult.channel === OTP_CHANNELS.SMS
+              ? 'تم إرسال كود تحقق عبر رسالة نصية (SMS) لأن هذا جهاز جديد'
               : 'تم إرسال كود تحقق لبريدك لأن هذا جهاز جديد',
         };
       }

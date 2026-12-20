@@ -54,9 +54,13 @@ CREATE TABLE IF NOT EXISTS "public"."otp_events" (
   "purpose" TEXT NOT NULL,
   "channel" TEXT NOT NULL,
   "outcome" TEXT NOT NULL,
+  "errorCode" TEXT,
   "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT "otp_events_pkey" PRIMARY KEY ("id")
 );
+
+ALTER TABLE "public"."otp_events"
+  ADD COLUMN IF NOT EXISTS "errorCode" TEXT;
 
 CREATE INDEX IF NOT EXISTS "otp_events_ip_createdAt_idx"
   ON "public"."otp_events"("ip", "createdAt");

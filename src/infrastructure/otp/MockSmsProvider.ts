@@ -1,12 +1,17 @@
 // ============================================================================
 // Platform: Commercial MikroTik Network & HotSpot Card Management System
-// File: src/infrastructure/otp/MockWhatsAppProvider.ts
+// File: src/infrastructure/otp/MockSmsProvider.ts
 // ============================================================================
 
 import { randomUUID } from 'node:crypto';
-import type { IOtpProvider, OtpPurpose, OtpSendResult } from '../../application/interfaces/IOtpProvider.js';
+import {
+  OTP_CHANNELS,
+  type IOtpProvider,
+  type OtpPurpose,
+  type OtpSendResult,
+} from '../../application/interfaces/IOtpProvider.js';
 
-export interface MockWhatsAppSentMessage {
+export interface MockSmsSentMessage {
   purpose: OtpPurpose;
   to: string;
   code: string;
@@ -15,19 +20,19 @@ export interface MockWhatsAppSentMessage {
   sentAt: Date;
 }
 
-export class MockWhatsAppProvider implements IOtpProvider {
-  public readonly channel = 'WHATSAPP' as const;
-  public readonly sentMessages: MockWhatsAppSentMessage[] = [];
+export class MockSmsProvider implements IOtpProvider {
+  public readonly channel = OTP_CHANNELS.SMS;
+  public readonly sentMessages: MockSmsSentMessage[] = [];
   private shouldFailNext = false;
   private failAll = false;
-  private failError = 'MOCK_WHATSAPP_DELIVERY_FAILED';
+  private failError = 'MOCK_SMS_DELIVERY_FAILED';
 
-  setFailAll(fail: boolean, error = 'MOCK_WHATSAPP_DELIVERY_FAILED'): void {
+  setFailAll(fail: boolean, error = 'MOCK_SMS_DELIVERY_FAILED'): void {
     this.failAll = fail;
     this.failError = error;
   }
 
-  failNextSend(error = 'MOCK_WHATSAPP_DELIVERY_FAILED'): void {
+  failNextSend(error = 'MOCK_SMS_DELIVERY_FAILED'): void {
     this.shouldFailNext = true;
     this.failError = error;
   }
@@ -53,7 +58,7 @@ export class MockWhatsAppProvider implements IOtpProvider {
       return { ok: false, error: this.failError };
     }
 
-    const providerRef = `mock-wa-${randomUUID()}`;
+    const providerRef = `mock-sms-${randomUUID()}`;
     this.sentMessages.push({
       purpose,
       to: to.trim(),

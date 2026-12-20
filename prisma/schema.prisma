@@ -752,8 +752,9 @@ model OtpEvent {
   phoneE164 String?
   ip        String
   purpose   String   // REGISTER | PHONE_VERIFY | LOGIN_DEVICE | PASSWORD_RESET
-  channel   String   // EMAIL | WHATSAPP | SYSTEM
+  channel   String   // EMAIL | SMS | SYSTEM
   outcome   String   // SENT | FAILED | VERIFIED | BAD_CODE | LOCKED | RATE_LIMITED
+  errorCode String?  // Sanitized raw provider error code (no PII / no secrets)
   createdAt DateTime @default(now())
 
   @@index([ip, createdAt])

@@ -3,13 +3,19 @@
 // File: src/application/services/OtpService.ts
 // Description: Hardened OTP generation, HMAC-SHA256+salt hashing (with legacy
 //              bcrypt verification), attempt locking, IP/target/daily rate
-//              limits, channel selection (WhatsApp -> Email fallback), & audit.
+//              limits, channel selection (SMS -> Email fallback), & audit.
 // ============================================================================
 
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import type { PrismaClient } from '@prisma/client/wasm.js';
-import type { IOtpProvider, OtpChannel, OtpPurpose } from '../interfaces/IOtpProvider.js';
+import {
+  OTP_CHANNELS,
+  type IOtpProvider,
+  type OtpChannel,
+  type OtpEventChannel,
+  type OtpPurpose,
+} from '../interfaces/IOtpProvider.js';
 import {
   InvalidOtpException,
   OtpLockedException,
@@ -19,7 +25,11 @@ import {
 import { maskPhone } from '../../domain/utils/phoneNormalizer.js';
 import { withOtpSchemaFallback } from '../../infrastructure/database/otpSchemaFallback.js';
 import { EmailOtpProvider } from '../../infrastructure/otp/EmailOtpProvider.js';
-import { WhatsAppMsg91Provider } from '../../infrastructure/otp/WhatsAppMsg91Provider.js';
+import {
+  SmsMsg91Provider,
+  sanitizeOtpErrorCode,
+  toMsg91Mobiles,
+} from '../../infrastructure/otp/SmsMsg91Provider.js';
 import { defaultEmailService } from '../../infrastructure/email/EmailService.js';
 
 export const OTP_LENGTH = 6;
@@ -30,6 +40,7 @@ export const OTP_SEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 export const OTP_HOURLY_TARGET_LIMIT = 5;
 export const OTP_HOURLY_IP_LIMIT = 10;
 export const OTP_DEFAULT_DAILY_LIMIT = 500;
+export const OTP_DEFAULT_SMS_DAILY_LIMIT = 200;
 
 export type OtpEventOutcome =
   | 'SENT'
@@ -100,8 +111,16 @@ export function getOtpDailyLimit(): number {
   return parsed;
 }
 
-export function isWhatsAppOtpEnabled(): boolean {
-  return process.env.OTP_WHATSAPP_ENABLED === 'true';
+export function getOtpSmsDailyLimit(): number {
+  const raw = process.env.OTP_SMS_DAILY_LIMIT;
+  if (raw === undefined || raw === '') return OTP_DEFAULT_SMS_DAILY_LIMIT;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return OTP_DEFAULT_SMS_DAILY_LIMIT;
+  return parsed;
+}
+
+export function isSmsOtpEnabled(): boolean {
+  return process.env.OTP_SMS_ENABLED === 'true';
 }
 
 export function generateOtpCode(): string {
@@ -169,17 +188,17 @@ function getTodayUtcDay(now: Date): string {
 
 export class OtpService {
   private readonly emailProvider: IOtpProvider;
-  private readonly whatsappProvider: IOtpProvider;
+  private readonly smsProvider: IOtpProvider;
 
   constructor(
     private readonly prisma: PrismaClient,
     options?: {
       emailProvider?: IOtpProvider;
-      whatsappProvider?: IOtpProvider;
+      smsProvider?: IOtpProvider;
     }
   ) {
     this.emailProvider = options?.emailProvider ?? new EmailOtpProvider(defaultEmailService);
-    this.whatsappProvider = options?.whatsappProvider ?? new WhatsAppMsg91Provider();
+    this.smsProvider = options?.smsProvider ?? new SmsMsg91Provider();
   }
 
   async issueAndSendOtp(input: IssueOtpInput): Promise<IssueOtpResult> {
@@ -198,22 +217,22 @@ export class OtpService {
     // 3. Per-IP hourly send limit (10/hour)
     await this.ensureIpSendLimit(clientIp, input.purpose, userId, input.phoneE164 ?? null, now);
 
-    // 4. Channel selection & daily cap check
-    const useWhatsAppCandidate = this.canAttemptWhatsApp(input);
-    let primaryChannel: OtpChannel = useWhatsAppCandidate ? 'WHATSAPP' : 'EMAIL';
+    // 4. Channel selection & independent SMS daily cap check (never caps EMAIL)
+    const useSmsCandidate = this.canAttemptSms(input);
+    let primaryChannel: OtpChannel = useSmsCandidate ? OTP_CHANNELS.SMS : OTP_CHANNELS.EMAIL;
     let dailyCapFallback = false;
 
-    if (primaryChannel === 'WHATSAPP') {
-      const dailyLimit = getOtpDailyLimit();
-      const todayCount = await this.getDailyQuotaCount(now, 'WHATSAPP');
-      if (todayCount >= dailyLimit) {
-        // Daily cap exceeded -> fall back to free EMAIL channel only
-        primaryChannel = 'EMAIL';
+    if (primaryChannel === OTP_CHANNELS.SMS) {
+      const smsDailyLimit = getOtpSmsDailyLimit();
+      const todaySmsCount = await this.getDailyQuotaCount(now, OTP_CHANNELS.SMS);
+      if (todaySmsCount >= smsDailyLimit) {
+        // SMS daily cap exceeded -> fall back to free EMAIL channel only
+        primaryChannel = OTP_CHANNELS.EMAIL;
         dailyCapFallback = true;
       }
     }
 
-    // 5. Generate code + salted HMAC
+    // 5. Generate code + salted HMAC (5-minute validity)
     const code = generateOtpCode();
     const salt = generateOtpSalt();
     const hmacHex = hashOtpWithSalt(code, salt);
@@ -223,25 +242,26 @@ export class OtpService {
     let fallbackUsed = dailyCapFallback;
     let providerRef: string | undefined;
 
-    if (primaryChannel === 'WHATSAPP' && input.phoneE164) {
-      const waResult = await this.safeProviderSend(
-        this.whatsappProvider,
+    if (primaryChannel === OTP_CHANNELS.SMS && input.phoneE164) {
+      const smsResult = await this.safeProviderSend(
+        this.smsProvider,
         input.purpose,
         input.phoneE164,
         code,
         input.locale
       );
 
-      if (waResult.ok) {
-        providerRef = waResult.providerRef;
+      if (smsResult.ok) {
+        providerRef = smsResult.providerRef;
       } else {
         await this.recordEvent({
           userId,
           phoneE164: input.phoneE164,
           ip: clientIp,
           purpose: input.purpose,
-          channel: 'WHATSAPP',
+          channel: OTP_CHANNELS.SMS,
           outcome: 'FAILED',
+          errorCode: smsResult.error ?? 'SMS_SEND_FAILED',
         });
 
         // Fall back ONCE to Email if user has an email address
@@ -263,13 +283,14 @@ export class OtpService {
             phoneE164: input.phoneE164,
             ip: clientIp,
             purpose: input.purpose,
-            channel: 'EMAIL',
+            channel: OTP_CHANNELS.EMAIL,
             outcome: 'FAILED',
+            errorCode: emailResult.error ?? 'EMAIL_SEND_FAILED',
           });
           throw new OtpSendFailedException();
         }
 
-        chosenChannel = 'EMAIL';
+        chosenChannel = OTP_CHANNELS.EMAIL;
         fallbackUsed = true;
         providerRef = emailResult.providerRef;
       }
@@ -280,8 +301,9 @@ export class OtpService {
           phoneE164: input.phoneE164,
           ip: clientIp,
           purpose: input.purpose,
-          channel: 'EMAIL',
+          channel: OTP_CHANNELS.EMAIL,
           outcome: 'FAILED',
+          errorCode: 'MISSING_EMAIL_RECIPIENT',
         });
         throw new OtpSendFailedException();
       }
@@ -300,13 +322,14 @@ export class OtpService {
           phoneE164: input.phoneE164,
           ip: clientIp,
           purpose: input.purpose,
-          channel: 'EMAIL',
+          channel: OTP_CHANNELS.EMAIL,
           outcome: 'FAILED',
+          errorCode: emailResult.error ?? 'EMAIL_SEND_FAILED',
         });
         throw new OtpSendFailedException();
       }
 
-      chosenChannel = 'EMAIL';
+      chosenChannel = OTP_CHANNELS.EMAIL;
       providerRef = emailResult.providerRef;
     }
 
@@ -357,7 +380,7 @@ export class OtpService {
         phoneE164: input.phoneE164,
         ip: clientIp,
         purpose: input.purpose,
-        channel: 'SYSTEM',
+        channel: OTP_CHANNELS.SYSTEM,
         outcome: 'BAD_CODE',
       });
       throw new InvalidOtpException();
@@ -370,7 +393,7 @@ export class OtpService {
         phoneE164: input.phoneE164,
         ip: clientIp,
         purpose: input.purpose,
-        channel: 'SYSTEM',
+        channel: OTP_CHANNELS.SYSTEM,
         outcome: 'BAD_CODE',
       });
       throw new InvalidOtpException();
@@ -390,7 +413,7 @@ export class OtpService {
         phoneE164: input.phoneE164,
         ip: clientIp,
         purpose: input.purpose,
-        channel: lockedRecord.channel ?? 'EMAIL',
+        channel: lockedRecord.channel ?? OTP_CHANNELS.EMAIL,
         outcome: 'LOCKED',
       });
       throw new OtpLockedException(retryAfterSeconds);
@@ -428,7 +451,7 @@ export class OtpService {
         phoneE164: input.phoneE164,
         ip: clientIp,
         purpose: input.purpose,
-        channel: candidates[0]?.channel ?? 'EMAIL',
+        channel: candidates[0]?.channel ?? OTP_CHANNELS.EMAIL,
         outcome: 'BAD_CODE',
       });
       throw new InvalidOtpException();
@@ -456,7 +479,7 @@ export class OtpService {
         phoneE164: input.phoneE164 ?? latest.phoneE164 ?? null,
         ip: clientIp,
         purpose: input.purpose,
-        channel: latest.channel ?? 'EMAIL',
+        channel: latest.channel ?? OTP_CHANNELS.EMAIL,
         outcome: shouldLock ? 'LOCKED' : 'BAD_CODE',
       });
 
@@ -474,13 +497,13 @@ export class OtpService {
       phoneE164: input.phoneE164 ?? matched.phoneE164 ?? null,
       ip: clientIp,
       purpose: input.purpose,
-      channel: matched.channel ?? 'EMAIL',
+      channel: matched.channel ?? OTP_CHANNELS.EMAIL,
       outcome: 'VERIFIED',
     });
 
     return {
       otpId: matched.id,
-      channel: matched.channel ?? 'EMAIL',
+      channel: matched.channel ?? OTP_CHANNELS.EMAIL,
       phoneE164: matched.phoneE164 ?? null,
     };
   }
@@ -500,31 +523,48 @@ export class OtpService {
     phoneE164?: string | null | undefined;
     ip: string;
     purpose: OtpPurpose;
-    channel: string;
+    channel: OtpEventChannel | string;
     outcome: OtpEventOutcome;
+    errorCode?: string | null | undefined;
   }): Promise<void> {
+    const baseData = {
+      userId: event.userId ?? null,
+      phoneE164: maskPhone(event.phoneE164),
+      ip: event.ip || 'unknown',
+      purpose: event.purpose,
+      channel: event.channel,
+      outcome: event.outcome,
+    };
+    const safeErrorCode = sanitizeOtpErrorCode(event.errorCode);
+
     await withOtpSchemaFallback(
       async () => {
-        await this.prisma.otpEvent.create({
+        await (this.prisma.otpEvent as any).create({
           data: {
-            userId: event.userId ?? null,
-            phoneE164: maskPhone(event.phoneE164),
-            ip: event.ip || 'unknown',
-            purpose: event.purpose,
-            channel: event.channel,
-            outcome: event.outcome,
+            ...baseData,
+            errorCode: safeErrorCode,
           },
         });
       },
       async () => {
-        // Older database without otp_events table: degrade silently
+        // Fallback when otp_events.errorCode column is not yet migrated,
+        // or silently degrade when otp_events table itself does not exist.
+        await withOtpSchemaFallback(
+          async () => {
+            await (this.prisma.otpEvent as any).create({
+              data: baseData,
+              select: { id: true },
+            });
+          },
+          async () => {}
+        );
       }
     );
   }
 
-  private canAttemptWhatsApp(input: IssueOtpInput): boolean {
-    if (!isWhatsAppOtpEnabled()) return false;
-    if (!input.phoneE164) return false;
+  private canAttemptSms(input: IssueOtpInput): boolean {
+    if (!isSmsOtpEnabled()) return false;
+    if (!input.phoneE164 || !toMsg91Mobiles(input.phoneE164)) return false;
     if (input.purpose === 'REGISTER' || input.purpose === 'PHONE_VERIFY') {
       return true;
     }
@@ -540,10 +580,10 @@ export class OtpService {
   ) {
     try {
       return await provider.send(purpose, to, code, locale);
-    } catch (err: any) {
+    } catch {
       return {
         ok: false,
-        error: err?.message ? String(err.message) : 'PROVIDER_EXCEPTION',
+        error: 'PROVIDER_EXCEPTION',
       };
     }
   }
@@ -567,7 +607,7 @@ export class OtpService {
         phoneE164,
         ip,
         purpose,
-        channel: locked.channel ?? 'EMAIL',
+        channel: locked.channel ?? OTP_CHANNELS.EMAIL,
         outcome: 'LOCKED',
       });
       throw new OtpLockedException(retryAfterSeconds);
@@ -602,7 +642,7 @@ export class OtpService {
           phoneE164,
           ip,
           purpose,
-          channel: 'SYSTEM',
+          channel: OTP_CHANNELS.SYSTEM,
           outcome: 'RATE_LIMITED',
         });
         throw new OtpRateLimitedException(retryAfterSeconds);
@@ -619,7 +659,7 @@ export class OtpService {
           phoneE164,
           ip,
           purpose,
-          channel: 'SYSTEM',
+          channel: OTP_CHANNELS.SYSTEM,
           outcome: 'RATE_LIMITED',
         });
         throw new OtpRateLimitedException(
@@ -664,7 +704,7 @@ export class OtpService {
         phoneE164,
         ip,
         purpose,
-        channel: 'SYSTEM',
+        channel: OTP_CHANNELS.SYSTEM,
         outcome: 'RATE_LIMITED',
       });
       throw new OtpRateLimitedException(
@@ -708,7 +748,7 @@ export class OtpService {
         phoneE164,
         ip,
         purpose,
-        channel: 'SYSTEM',
+        channel: OTP_CHANNELS.SYSTEM,
         outcome: 'RATE_LIMITED',
       });
       throw new OtpRateLimitedException(

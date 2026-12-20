@@ -17,11 +17,11 @@ import {
   verifyOtpHash,
 } from '../../src/application/services/OtpService.js';
 import { EmailOtpProvider } from '../../src/infrastructure/otp/EmailOtpProvider.js';
-import { MockWhatsAppProvider } from '../../src/infrastructure/otp/MockWhatsAppProvider.js';
+import { MockSmsProvider } from '../../src/infrastructure/otp/MockSmsProvider.js';
 import {
-  WhatsAppMsg91Provider,
-  Msg91NotConfiguredError,
-} from '../../src/infrastructure/otp/WhatsAppMsg91Provider.js';
+  SmsMsg91Provider,
+  DEFAULT_MSG91_TEMPLATE_ID,
+} from '../../src/infrastructure/otp/SmsMsg91Provider.js';
 import {
   hasUserOtpColumns,
   findUserUniqueSafe,
@@ -35,9 +35,8 @@ import type { IEmailService } from '../../src/infrastructure/email/EmailService.
 describe('OTP Hardening Unit Tests', () => {
   const savedEnv = {
     MSG91_AUTH_KEY: process.env.MSG91_AUTH_KEY,
-    MSG91_TEMPLATE_NAME: process.env.MSG91_TEMPLATE_NAME,
-    MSG91_SENDER: process.env.MSG91_SENDER,
-    OTP_WHATSAPP_ENABLED: process.env.OTP_WHATSAPP_ENABLED,
+    MSG91_TEMPLATE_ID: process.env.MSG91_TEMPLATE_ID,
+    OTP_SMS_ENABLED: process.env.OTP_SMS_ENABLED,
   };
 
   afterEach(() => {
@@ -148,7 +147,7 @@ describe('OTP Hardening Unit Tests', () => {
   });
 
   // --------------------------------------------------------------------------
-  // 3. IOtpProvider Implementations (Email, MockWhatsApp, MSG91 Skeleton)
+  // 3. IOtpProvider Implementations (Email, MockSms, SmsMsg91 Config)
   // --------------------------------------------------------------------------
   describe('IOtpProvider implementations', () => {
     it('EmailOtpProvider routes LOGIN_DEVICE and other purposes cleanly and handles failure', async () => {
@@ -192,53 +191,44 @@ describe('OTP Hardening Unit Tests', () => {
       assert.strictEqual(f2.ok, false);
     });
 
-    it('MockWhatsAppProvider records deliveries and supports simulated failures', async () => {
-      const mockWa = new MockWhatsAppProvider();
-      const okRes = await mockWa.send('PHONE_VERIFY', '+249912345678', '112233', 'ar');
+    it('MockSmsProvider records deliveries and supports simulated failures', async () => {
+      const mockSms = new MockSmsProvider();
+      const okRes = await mockSms.send('PHONE_VERIFY', '+249912345678', '112233', 'ar');
       assert.strictEqual(okRes.ok, true);
-      assert.ok(okRes.providerRef?.startsWith('mock-wa-'));
-      assert.strictEqual(mockWa.sentMessages.length, 1);
-      assert.strictEqual(mockWa.sentMessages[0]!.code, '112233');
+      assert.ok(okRes.providerRef?.startsWith('mock-sms-'));
+      assert.strictEqual(mockSms.sentMessages.length, 1);
+      assert.strictEqual(mockSms.sentMessages[0]!.code, '112233');
 
-      mockWa.failNextSend('TEMP_OUTAGE');
-      const failRes = await mockWa.send('PHONE_VERIFY', '+249912345678', '445566', 'ar');
+      mockSms.failNextSend('TEMP_OUTAGE');
+      const failRes = await mockSms.send('PHONE_VERIFY', '+249912345678', '445566', 'ar');
       assert.strictEqual(failRes.ok, false);
       assert.strictEqual(failRes.error, 'TEMP_OUTAGE');
 
       // Subsequent send succeeds again
-      const nextRes = await mockWa.send('PHONE_VERIFY', '+249912345678', '778899', 'ar');
+      const nextRes = await mockSms.send('PHONE_VERIFY', '+249912345678', '778899', 'ar');
       assert.strictEqual(nextRes.ok, true);
     });
 
-    it('WhatsAppMsg91Provider reads env config and throws NotConfigured', async () => {
+    it('SmsMsg91Provider returns MSG91_NOT_CONFIGURED when MSG91_AUTH_KEY is absent', async () => {
       delete process.env.MSG91_AUTH_KEY;
-      delete process.env.MSG91_TEMPLATE_NAME;
-      delete process.env.MSG91_SENDER;
+      delete process.env.MSG91_TEMPLATE_ID;
 
-      const msg91 = new WhatsAppMsg91Provider();
-      await assert.rejects(
-        () => msg91.send('LOGIN_DEVICE', '+249912345678', '123456', 'ar'),
-        (err: any) => {
-          assert.ok(err instanceof Msg91NotConfiguredError);
-          assert.strictEqual(err.name, 'NotConfigured');
-          assert.strictEqual(err.code, 'NOT_CONFIGURED');
-          return true;
-        }
-      );
+      let fetchCalled = false;
+      const msg91 = new SmsMsg91Provider({
+        fetchFn: (async () => {
+          fetchCalled = true;
+          throw new Error('Should not be called');
+        }) as unknown as typeof fetch,
+      });
 
-      // Even with dummy test env values present, still throws NotConfigured (no external call!)
-      process.env.MSG91_AUTH_KEY = 'dummy-test-placeholder';
-      process.env.MSG91_TEMPLATE_NAME = 'dummy_template';
-      process.env.MSG91_SENDER = 'dummy_sender';
       const cfg = msg91.getConfig();
-      assert.strictEqual(cfg.authKey, 'dummy-test-placeholder');
-      assert.strictEqual(cfg.templateName, 'dummy_template');
-      assert.strictEqual(cfg.sender, 'dummy_sender');
+      assert.strictEqual(cfg.authKey, undefined);
+      assert.strictEqual(cfg.templateId, DEFAULT_MSG91_TEMPLATE_ID);
 
-      await assert.rejects(
-        () => msg91.send('LOGIN_DEVICE', '+249912345678', '123456', 'ar'),
-        (err: any) => err instanceof Msg91NotConfiguredError && err.name === 'NotConfigured'
-      );
+      const res = await msg91.send('LOGIN_DEVICE', '+249912345678', '123456', 'ar');
+      assert.strictEqual(res.ok, false);
+      assert.strictEqual(res.error, 'MSG91_NOT_CONFIGURED');
+      assert.strictEqual(fetchCalled, false);
     });
   });
 
@@ -357,7 +347,7 @@ describe('OTP Hardening Unit Tests', () => {
         },
       };
 
-      process.env.OTP_WHATSAPP_ENABLED = 'false';
+      process.env.OTP_SMS_ENABLED = 'false';
       const service = new OtpService(legacyPrisma, {
         emailProvider: new EmailOtpProvider(capturingEmail),
       });

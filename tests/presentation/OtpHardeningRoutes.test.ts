@@ -5,8 +5,8 @@
 //   - 5-attempt 15-min lock & unlock (verify-device-otp & reset-password)
 //   - 10/hour per-IP rate limit (send & verify)
 //   - Fail-closed on delivery failure & NEVER auto-trust device
-//   - 60s cooldown, 5/hour per user/phone, daily cap (OTP_DAILY_LIMIT -> email)
-//   - WhatsApp -> Email single fallback + MockWhatsAppProvider
+//   - 60s cooldown, 5/hour per user/phone, daily cap (OTP_SMS_DAILY_LIMIT -> email)
+//   - SMS -> Email single fallback + MockSmsProvider
 //   - HMAC-SHA256+salt hashing, legacy bcrypt compatibility, 5-min expiry
 //   - Anti-enumeration & otp_events masking (last 3 digits, zero OTP codes)
 //   - Phone normalization on /auth/register (REQUIRE_PHONE_ON_REGISTER true/false)
@@ -22,9 +22,10 @@ import { buildApp } from '../../src/presentation/http/server.js';
 import { prisma } from '../../src/infrastructure/database/prisma.js';
 import { hashPassword } from '../../src/infrastructure/security/password.js';
 import { signToken } from '../../src/infrastructure/security/jwt.js';
+import { OTP_CHANNELS } from '../../src/application/interfaces/IOtpProvider.js';
 import { OtpService } from '../../src/application/services/OtpService.js';
 import { EmailOtpProvider } from '../../src/infrastructure/otp/EmailOtpProvider.js';
-import { MockWhatsAppProvider } from '../../src/infrastructure/otp/MockWhatsAppProvider.js';
+import { MockSmsProvider } from '../../src/infrastructure/otp/MockSmsProvider.js';
 import type { IEmailService } from '../../src/infrastructure/email/EmailService.js';
 
 interface CapturedEmail {
@@ -66,7 +67,7 @@ class CapturingEmailService implements IEmailService {
 describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
   let app: FastifyInstance;
   let emailService: CapturingEmailService;
-  let mockWhatsApp: MockWhatsAppProvider;
+  let mockSms: MockSmsProvider;
   let otpService: OtpService;
 
   const createdTenantIds: string[] = [];
@@ -128,22 +129,22 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
   }
 
   const savedEnv = {
-    OTP_WHATSAPP_ENABLED: process.env.OTP_WHATSAPP_ENABLED,
-    OTP_DAILY_LIMIT: process.env.OTP_DAILY_LIMIT,
+    OTP_SMS_ENABLED: process.env.OTP_SMS_ENABLED,
+    OTP_SMS_DAILY_LIMIT: process.env.OTP_SMS_DAILY_LIMIT,
     REQUIRE_PHONE_ON_REGISTER: process.env.REQUIRE_PHONE_ON_REGISTER,
   };
 
   before(async () => {
     process.env.NODE_ENV = 'test';
-    process.env.OTP_WHATSAPP_ENABLED = 'false';
-    delete process.env.OTP_DAILY_LIMIT;
+    process.env.OTP_SMS_ENABLED = 'false';
+    delete process.env.OTP_SMS_DAILY_LIMIT;
     delete process.env.REQUIRE_PHONE_ON_REGISTER;
 
     emailService = new CapturingEmailService();
-    mockWhatsApp = new MockWhatsAppProvider();
+    mockSms = new MockSmsProvider();
     otpService = new OtpService(prisma, {
       emailProvider: new EmailOtpProvider(emailService),
-      whatsappProvider: mockWhatsApp,
+      smsProvider: mockSms,
     });
 
     app = await buildApp({ otpService });
@@ -152,9 +153,9 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
 
   afterEach(async () => {
     emailService.clear();
-    mockWhatsApp.clear();
-    process.env.OTP_WHATSAPP_ENABLED = 'false';
-    delete process.env.OTP_DAILY_LIMIT;
+    mockSms.clear();
+    process.env.OTP_SMS_ENABLED = 'false';
+    delete process.env.OTP_SMS_DAILY_LIMIT;
     delete process.env.REQUIRE_PHONE_ON_REGISTER;
   });
 
@@ -491,7 +492,7 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
   });
 
   // --------------------------------------------------------------------------
-  // 4. 60s Cooldown, 5/Hour Target Limit, Daily Cap, & WhatsApp -> Email Fallback
+  // 4. 60s Cooldown, 5/Hour Target Limit, Daily Cap, & SMS -> Email Fallback
   // --------------------------------------------------------------------------
   it('6. enforces 60s cooldown and 5/hour per-user limit on resend-device-otp', async () => {
     const user = await createTestUser();
@@ -553,11 +554,11 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
     assert.ok(JSON.parse(sixth.body).retryAfterSeconds > 0);
   });
 
-  it('7. selects WhatsApp when enabled & verified, falls back ONCE to Email on failure, and downgrades to Email when OTP_DAILY_LIMIT is reached', async () => {
-    process.env.OTP_WHATSAPP_ENABLED = 'true';
-    process.env.OTP_DAILY_LIMIT = '2';
+  it('7. selects SMS when enabled & verified, falls back ONCE to Email on failure (recording errorCode), and downgrades to Email when OTP_SMS_DAILY_LIMIT is reached', async () => {
+    process.env.OTP_SMS_ENABLED = 'true';
+    process.env.OTP_SMS_DAILY_LIMIT = '2';
 
-    // Reset today's WhatsApp quota before testing daily limit
+    // Reset today's SMS quota before testing daily limit
     await prisma.otpDailyQuota.deleteMany({ where: { day: todayUtc } });
 
     const verifiedUser = await createTestUser({
@@ -570,7 +571,7 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
     });
     const ip = nextTestIp();
 
-    // A) Unverified phone on LOGIN_DEVICE must use EMAIL (not WhatsApp)
+    // A) Unverified phone on LOGIN_DEVICE must use EMAIL (not SMS)
     const unverifiedLogin = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/login',
@@ -578,62 +579,62 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
       payload: {
         username: unverifiedUser.username,
         password: unverifiedUser.password,
-        deviceFingerprint: 'fp-unverified-wa',
+        deviceFingerprint: 'fp-unverified-sms',
       },
     });
     assert.strictEqual(unverifiedLogin.statusCode, 200);
-    assert.strictEqual(JSON.parse(unverifiedLogin.body).data.channel, 'EMAIL');
-    assert.strictEqual(mockWhatsApp.sentMessages.length, 0);
+    assert.strictEqual(JSON.parse(unverifiedLogin.body).data.channel, OTP_CHANNELS.EMAIL);
+    assert.strictEqual(mockSms.sentMessages.length, 0);
 
-    // B) Verified phone -> uses WHATSAPP (#1 of daily limit 2)
-    const waLogin1 = await app.inject({
+    // B) Verified phone -> uses SMS (#1 of daily limit 2)
+    const smsLogin1 = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/login',
       remoteAddress: ip,
       payload: {
         username: verifiedUser.username,
         password: verifiedUser.password,
-        deviceFingerprint: 'fp-wa-1',
+        deviceFingerprint: 'fp-sms-1',
       },
     });
-    assert.strictEqual(waLogin1.statusCode, 200);
-    const waBody1 = JSON.parse(waLogin1.body).data;
-    assert.strictEqual(waBody1.channel, 'WHATSAPP');
-    assert.strictEqual(waBody1.phoneMasked, '+*********678');
-    assert.strictEqual(mockWhatsApp.sentMessages.length, 1);
+    assert.strictEqual(smsLogin1.statusCode, 200);
+    const smsBody1 = JSON.parse(smsLogin1.body).data;
+    assert.strictEqual(smsBody1.channel, OTP_CHANNELS.SMS);
+    assert.strictEqual(smsBody1.phoneMasked, '+*********678');
+    assert.strictEqual(mockSms.sentMessages.length, 1);
 
-    // C) WhatsApp failure -> single fallback to EMAIL (does NOT retry WhatsApp)
+    // C) SMS failure -> single fallback to EMAIL (does NOT retry SMS) & logs raw errorCode in otp_events
     await prisma.loginOtp.updateMany({
       where: { userId: verifiedUser.userId },
       data: { createdAt: new Date(Date.now() - 90 * 1000) },
     });
-    mockWhatsApp.failNextSend('WA_PROVIDER_DOWN');
+    mockSms.failNextSend('HTTP_502');
     const fallbackRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/resend-device-otp',
       remoteAddress: ip,
-      payload: { tempToken: waBody1.tempToken },
+      payload: { tempToken: smsBody1.tempToken },
     });
     assert.strictEqual(fallbackRes.statusCode, 200);
-    assert.strictEqual(JSON.parse(fallbackRes.body).channel, 'EMAIL');
-    assert.strictEqual(mockWhatsApp.sentMessages.length, 1, 'Failed WA attempt not added');
+    assert.strictEqual(JSON.parse(fallbackRes.body).channel, OTP_CHANNELS.EMAIL);
+    assert.strictEqual(mockSms.sentMessages.length, 1, 'Failed SMS attempt not added');
 
-    // D) WhatsApp succeeds again (#2 of daily limit 2)
+    // D) SMS succeeds again (#2 of daily limit 2)
     await prisma.loginOtp.updateMany({
       where: { userId: verifiedUser.userId },
       data: { createdAt: new Date(Date.now() - 90 * 1000) },
     });
-    const waRes2 = await app.inject({
+    const smsRes2 = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/resend-device-otp',
       remoteAddress: ip,
-      payload: { tempToken: waBody1.tempToken },
+      payload: { tempToken: smsBody1.tempToken },
     });
-    assert.strictEqual(waRes2.statusCode, 200);
-    assert.strictEqual(JSON.parse(waRes2.body).channel, 'WHATSAPP');
-    assert.strictEqual(mockWhatsApp.sentMessages.length, 2);
+    assert.strictEqual(smsRes2.statusCode, 200);
+    assert.strictEqual(JSON.parse(smsRes2.body).channel, OTP_CHANNELS.SMS);
+    assert.strictEqual(mockSms.sentMessages.length, 2);
 
-    // E) Daily limit (2) reached -> next send MUST downgrade to EMAIL without calling WhatsApp
+    // E) Independent SMS daily limit (2) reached -> next send MUST downgrade to EMAIL without calling SMS
     await prisma.loginOtp.updateMany({
       where: { userId: verifiedUser.userId },
       data: { createdAt: new Date(Date.now() - 90 * 1000) },
@@ -642,24 +643,29 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
       method: 'POST',
       url: '/api/v1/auth/resend-device-otp',
       remoteAddress: ip,
-      payload: { tempToken: waBody1.tempToken },
+      payload: { tempToken: smsBody1.tempToken },
     });
     assert.strictEqual(dailyCapRes.statusCode, 200);
-    assert.strictEqual(JSON.parse(dailyCapRes.body).channel, 'EMAIL');
-    assert.strictEqual(mockWhatsApp.sentMessages.length, 2, 'WhatsApp must NOT be called past daily limit');
+    assert.strictEqual(JSON.parse(dailyCapRes.body).channel, OTP_CHANNELS.EMAIL);
+    assert.strictEqual(mockSms.sentMessages.length, 2, 'SMS must NOT be called past daily limit');
 
-    // F) Verify otp_events NEVER store unmasked full phone numbers or OTP codes
+    // F) Verify otp_events recorded raw sanitized errorCode and NEVER store full phone or OTP codes
     const events = await prisma.otpEvent.findMany({
       where: { userId: verifiedUser.userId },
     });
     assert.ok(events.length >= 4);
+    const failedSmsEvent = events.find(
+      (ev) => ev.channel === OTP_CHANNELS.SMS && ev.outcome === 'FAILED'
+    );
+    assert.ok(failedSmsEvent, 'Failed SMS event must be recorded');
+    assert.strictEqual(failedSmsEvent.errorCode, 'HTTP_502');
     for (const ev of events) {
       if (ev.phoneE164) {
         assert.strictEqual(ev.phoneE164, '+*********678', 'Phone in otp_events must be masked to last 3 digits');
         assert.ok(!ev.phoneE164.includes('249912345'));
       }
       const serialized = JSON.stringify(ev);
-      for (const msg of mockWhatsApp.sentMessages) {
+      for (const msg of mockSms.sentMessages) {
         assert.ok(!serialized.includes(msg.code), 'OTP code must NEVER appear in otp_events');
       }
     }
@@ -827,7 +833,7 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
   // 7. Authenticated /auth/phone/send-otp & /auth/phone/verify
   // --------------------------------------------------------------------------
   it('10. verifies profile phone via authenticated /auth/phone/send-otp and /auth/phone/verify', async () => {
-    process.env.OTP_WHATSAPP_ENABLED = 'true';
+    process.env.OTP_SMS_ENABLED = 'true';
     const user = await createTestUser({ phoneE164: null, phoneVerifiedAt: null });
     const ip = nextTestIp();
     const token = signToken({
@@ -856,7 +862,7 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
     assert.strictEqual(badPhone.statusCode, 400);
     assert.strictEqual(JSON.parse(badPhone.body).errorCode, 'INVALID_PHONE');
 
-    // Valid Sudanese phone -> sends OTP via MockWhatsAppProvider
+    // Valid Sudanese phone -> sends OTP via MockSmsProvider
     const sendRes = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/phone/send-otp',
@@ -866,10 +872,10 @@ describe('OTP Hardening & Multi-Channel Integration Tests (Local DB)', () => {
     });
     assert.strictEqual(sendRes.statusCode, 200);
     const sendBody = JSON.parse(sendRes.body).data;
-    assert.strictEqual(sendBody.channel, 'WHATSAPP');
+    assert.strictEqual(sendBody.channel, OTP_CHANNELS.SMS);
     assert.strictEqual(sendBody.phoneMasked, '+*********678');
-    assert.strictEqual(mockWhatsApp.sentMessages.length, 1);
-    const code = mockWhatsApp.sentMessages[0]!.code;
+    assert.strictEqual(mockSms.sentMessages.length, 1);
+    const code = mockSms.sentMessages[0]!.code;
 
     // Verifying against a DIFFERENT phone fails
     const wrongPhoneRes = await app.inject({
