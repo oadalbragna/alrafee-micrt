@@ -4,8 +4,6 @@
 // Application Use Case: User Authentication & JWT Issuance (Rule 14, Rule 19)
 // ============================================================================
 
-import crypto from 'node:crypto';
-import bcrypt from 'bcryptjs';
 import { IUserRepository } from '../../interfaces/IUserRepository.js';
 import { IAuditLogger } from '../../interfaces/IAuditLogger.js';
 import { verifyPassword } from '../../../infrastructure/security/password.js';
@@ -18,6 +16,10 @@ import { InactiveUserException } from '../../../domain/exceptions/InactiveUserEx
 import { PendingApprovalException } from '../../../domain/exceptions/PendingApprovalException.js';
 import { MaintenanceException } from '../../../domain/exceptions/MaintenanceException.js';
 import { getMaintenanceConfig } from '../../../presentation/http/middlewares/maintenanceMiddleware.js';
+import { OtpService } from '../../services/OtpService.js';
+import { EmailOtpProvider } from '../../../infrastructure/otp/EmailOtpProvider.js';
+import { maskPhone } from '../../../domain/utils/phoneNormalizer.js';
+import type { OtpChannel } from '../../interfaces/IOtpProvider.js';
 
 export interface LoginInput {
   identifier?: string | undefined;
@@ -41,7 +43,9 @@ export interface LoginOutput {
   } | undefined;
   requiresDeviceVerification?: boolean | undefined;
   tempToken?: string | undefined;
+  channel?: OtpChannel | undefined;
   emailMasked?: string | undefined;
+  phoneMasked?: string | null | undefined;
   message?: string | undefined;
 }
 
@@ -49,12 +53,21 @@ export interface LoginOutput {
 const DUMMY_PASSWORD_HASH = '$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
 
 export class LoginUseCase {
+  private readonly otpService: OtpService;
+
   constructor(
     private readonly userRepository: IUserRepository,
     private readonly auditLogger?: IAuditLogger,
     private readonly prisma: PrismaClient = defaultPrisma,
-    private readonly emailService: IEmailService = defaultEmailService
-  ) {}
+    private readonly emailService: IEmailService = defaultEmailService,
+    otpService?: OtpService
+  ) {
+    this.otpService =
+      otpService ??
+      new OtpService(this.prisma, {
+        emailProvider: new EmailOtpProvider(this.emailService),
+      });
+  }
 
   async execute(input: LoginInput): Promise<LoginOutput> {
     const rawIdentifier = input.identifier || input.username;
@@ -149,7 +162,7 @@ export class LoginUseCase {
     }
 
     // ------------------------------------------------------------------------
-    // Device Fingerprint & Trust Verification (Security Rule 14)
+    // Device Fingerprint & Trust Verification (Security Rule 14 - Fail Closed)
     // ------------------------------------------------------------------------
     if (input.deviceFingerprint && input.deviceFingerprint.trim().length > 0) {
       const cleanFingerprint = input.deviceFingerprint.trim();
@@ -172,95 +185,44 @@ export class LoginUseCase {
           },
         });
       } else {
-        // Untrusted / new device: verify whether email delivery is available
-        const isEmailConfigured = typeof this.emailService.isConfigured === 'function'
-          ? this.emailService.isConfigured()
-          : (process.env.NODE_ENV === 'test' || Boolean(process.env.SMTP_USER?.trim() && process.env.SMTP_APP_PASSWORD?.trim()));
-
-        let emailSent = false;
-        const otpCode = crypto.randomInt(100000, 1000000).toString();
-
-        if (user.email && isEmailConfigured) {
-          const otpHash = await bcrypt.hash(otpCode, 10);
-          const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-
-          await this.prisma.loginOtp.create({
-            data: {
-              userId: user.id,
-              otpHash,
-              expiresAt,
-              used: false,
-            },
-          });
-
-          try {
-            emailSent = await this.emailService.sendDeviceVerificationOtpEmail(
-              user.email,
-              otpCode,
-              input.deviceLabel
-            );
-          } catch (emailErr) {
-            console.error('[LoginUseCase] Failed to send device verification email:', emailErr);
-            emailSent = false;
-          }
-        }
-
-        if (emailSent) {
-          const tempToken = signTempToken({
-            userId: user.id,
-            tenantId: user.tenantId,
-          });
-
-          const maskEmail = (email?: string | null): string => {
-            if (!email || !email.includes('@')) return 'بريدك الإلكتروني المسجل';
-            const parts = email.split('@');
-            const local = parts[0] || '';
-            const domain = parts[1] || '';
-            const maskedLocal = local.length <= 2 ? `${local}***` : `${local[0]}***${local[local.length - 1]}`;
-            return `${maskedLocal}@${domain}`;
-          };
-
-          return {
-            requiresDeviceVerification: true,
-            tempToken,
-            emailMasked: maskEmail(user.email),
-            message: 'تم إرسال كود تحقق لبريدك لأن هذا جهاز جديد',
-          };
-        }
-
-        // Fallback: When email is not configured, delivery fails, or user has no email,
-        // do not block or trap the authenticated user in an impossible OTP challenge.
-        // Auto-trust the device upon verified password, record security audit log, and proceed to issue token.
-        await this.prisma.trustedDevice.upsert({
-          where: {
-            userId_deviceFingerprint: {
-              userId: user.id,
-              deviceFingerprint: cleanFingerprint,
-            },
-          },
-          create: {
-            userId: user.id,
-            deviceFingerprint: cleanFingerprint,
-            deviceLabel: input.deviceLabel ?? null,
-            lastUsedAt: new Date(),
-          },
-          update: {
-            lastUsedAt: new Date(),
-            ...(input.deviceLabel ? { deviceLabel: input.deviceLabel } : {}),
-          },
+        // Untrusted / new device: issue OTP via hardened OtpService.
+        // STRICT FAIL-CLOSED: If OTP delivery fails, throw OtpSendFailedException and
+        // NEVER auto-trust the device or issue a session token.
+        const otpResult = await this.otpService.issueAndSendOtp({
+          userId: user.id,
+          purpose: 'LOGIN_DEVICE',
+          email: user.email ?? null,
+          phoneE164: user.phoneE164 ?? null,
+          phoneVerifiedAt: user.phoneVerifiedAt ?? null,
+          ip: input.ip || 'unknown',
         });
 
-        if (this.auditLogger) {
-          await this.auditLogger.log(
-            user.tenantId,
-            user.id,
-            'LOGIN',
-            'User',
-            user.id,
-            `Device "${cleanFingerprint}" trusted upon login (email OTP delivery unavailable)`,
-            'SUCCESS'
-          );
-        }
+        const tempToken = signTempToken({
+          userId: user.id,
+          tenantId: user.tenantId,
+        });
+
+        const maskEmail = (email?: string | null): string => {
+          if (!email || !email.includes('@')) return 'بريدك الإلكتروني المسجل';
+          const parts = email.split('@');
+          const local = parts[0] || '';
+          const domain = parts[1] || '';
+          const maskedLocal =
+            local.length <= 2 ? `${local}***` : `${local[0]}***${local[local.length - 1]}`;
+          return `${maskedLocal}@${domain}`;
+        };
+
+        return {
+          requiresDeviceVerification: true,
+          tempToken,
+          channel: otpResult.channel,
+          emailMasked: maskEmail(user.email),
+          ...(otpResult.channel === 'WHATSAPP' ? { phoneMasked: maskPhone(user.phoneE164) } : {}),
+          message:
+            otpResult.channel === 'WHATSAPP'
+              ? 'تم إرسال كود تحقق عبر واتساب لأن هذا جهاز جديد'
+              : 'تم إرسال كود تحقق لبريدك لأن هذا جهاز جديد',
+        };
       }
     }
 

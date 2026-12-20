@@ -4,14 +4,18 @@
 // Use Case: Verify Device OTP, Trust Device, and Issue Full JWT Token (Rule 14)
 // ============================================================================
 
-import bcrypt from 'bcryptjs';
 import { PrismaClient } from '@prisma/client/wasm.js';
 import { prisma as defaultPrisma } from '../../../infrastructure/database/prisma.js';
 import { signToken, verifyTempToken } from '../../../infrastructure/security/jwt.js';
 import { IAuditLogger } from '../../interfaces/IAuditLogger.js';
 import { defaultAuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
-import { InvalidOtpException } from '../../../domain/exceptions/OtpExceptions.js';
+import {
+  InvalidOtpException,
+  OtpRateLimitedException,
+} from '../../../domain/exceptions/OtpExceptions.js';
 import { InactiveUserException } from '../../../domain/exceptions/InactiveUserException.js';
+import { OtpService } from '../../services/OtpService.js';
+import { findUserUniqueSafe } from '../../../infrastructure/database/otpSchemaFallback.js';
 
 export interface VerifyDeviceOtpInput {
   tempToken: string;
@@ -36,17 +40,37 @@ export interface VerifyDeviceOtpOutput {
 }
 
 export class VerifyDeviceOtpUseCase {
+  private readonly otpService: OtpService;
+
   constructor(
     private readonly prisma: PrismaClient = defaultPrisma,
-    private readonly auditLogger: IAuditLogger = defaultAuditLogger
-  ) {}
+    private readonly auditLogger: IAuditLogger = defaultAuditLogger,
+    otpService?: OtpService
+  ) {
+    this.otpService = otpService ?? new OtpService(this.prisma);
+  }
 
   async execute(input: VerifyDeviceOtpInput): Promise<VerifyDeviceOtpOutput> {
+    const clientIp = input.ip || 'unknown';
+
     // 1. Verify temporary token structure and expiration
     let decodedPayload: { userId: string; tenantId: string };
     try {
       decodedPayload = verifyTempToken(input.tempToken);
     } catch {
+      // Enforce IP rate limit even on invalid tempToken attempts
+      try {
+        await this.otpService.verifyOtp({
+          userId: null,
+          purpose: 'LOGIN_DEVICE',
+          code: input.otpCode || '',
+          ip: clientIp,
+        });
+      } catch (err) {
+        if (err instanceof OtpRateLimitedException) {
+          throw err;
+        }
+      }
       throw new InvalidOtpException('رمز التحقق المؤقت منتهي الصلاحية أو غير صالح');
     }
 
@@ -57,8 +81,8 @@ export class VerifyDeviceOtpUseCase {
       throw new InvalidOtpException('كود التحقق وبصمة الجهاز مطلوبان لإتمام التحقق');
     }
 
-    // 2. Fetch user
-    const user = await this.prisma.user.findUnique({
+    // 2. Fetch user (schema-fallback safe)
+    const user = await findUserUniqueSafe(this.prisma, {
       where: { id: decodedPayload.userId },
       include: { tenant: true },
     });
@@ -71,52 +95,17 @@ export class VerifyDeviceOtpUseCase {
       throw new InactiveUserException('حساب الشبكة موقوف أو محذوف');
     }
 
-    // 3. Find candidate unexpired & unused login OTPs
-    const now = new Date();
-    const candidateOtps = await this.prisma.loginOtp.findMany({
-      where: {
-        userId: user.id,
-        used: false,
-        expiresAt: {
-          gt: now,
-        },
-      },
-      orderBy: {
-        createdAt: 'desc',
-      },
+    // 3. Verify OTP via hardened OtpService (IP limit, 5-attempt 15m lock, 5m expiry, HMAC+salt/bcrypt, single-use)
+    await this.otpService.verifyOtp({
+      userId: user.id,
+      phoneE164: user.phoneE164 ?? null,
+      purpose: 'LOGIN_DEVICE',
+      code: cleanOtp,
+      ip: clientIp,
     });
 
-    if (candidateOtps.length === 0) {
-      throw new InvalidOtpException('كود التحقق غير صحيح أو انتهت صلاحيته');
-    }
-
-    // 4. Verify OTP code against stored hashes
-    let matchingOtp: (typeof candidateOtps)[0] | null = null;
-    for (const candidate of candidateOtps) {
-      const isMatch = await bcrypt.compare(cleanOtp, candidate.otpHash);
-      if (isMatch) {
-        matchingOtp = candidate;
-        break;
-      }
-    }
-
-    if (!matchingOtp) {
-      throw new InvalidOtpException('كود التحقق غير صحيح أو انتهت صلاحيته');
-    }
-
-    // 5. Atomic persistence: mark OTP used, register TrustedDevice, update last login
+    // 4. Atomic persistence: register TrustedDevice & update last login
     await this.prisma.$transaction([
-      this.prisma.loginOtp.update({
-        where: { id: matchingOtp.id },
-        data: { used: true },
-      }),
-      this.prisma.loginOtp.updateMany({
-        where: {
-          userId: user.id,
-          used: false,
-        },
-        data: { used: true },
-      }),
       this.prisma.trustedDevice.upsert({
         where: {
           userId_deviceFingerprint: {
@@ -141,10 +130,11 @@ export class VerifyDeviceOtpUseCase {
           lastLoginAt: new Date(),
           ...(input.ip ? { lastLoginIp: input.ip } : {}),
         },
+        select: { id: true },
       }),
     ]);
 
-    // 6. Security Audit Log (action: LOGIN, description: "دخول من جهاز جديد تم التحقق منه")
+    // 5. Security Audit Log (action: LOGIN, description: "دخول من جهاز جديد تم التحقق منه")
     if (this.auditLogger) {
       await this.auditLogger.log(
         user.tenantId,
@@ -157,7 +147,7 @@ export class VerifyDeviceOtpUseCase {
       );
     }
 
-    // 7. Issue full 24h JWT token
+    // 6. Issue full 24h JWT token
     const token = signToken({
       userId: user.id,
       tenantId: user.tenantId,

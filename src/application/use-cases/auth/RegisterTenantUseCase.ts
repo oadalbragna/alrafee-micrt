@@ -11,6 +11,16 @@ import { IAuditLogger } from '../../interfaces/IAuditLogger.js';
 import { IEmailService, defaultEmailService } from '../../../infrastructure/email/EmailService.js';
 import { hashPassword } from '../../../infrastructure/security/password.js';
 import { ConflictException } from '../../../domain/exceptions/ConflictException.js';
+import { InvalidPhoneException } from '../../../domain/exceptions/OtpExceptions.js';
+import { normalizePhone } from '../../../domain/utils/phoneNormalizer.js';
+import {
+  createUserWithOtpFallback,
+  hasUserOtpColumns,
+} from '../../../infrastructure/database/otpSchemaFallback.js';
+
+export function isPhoneRequiredOnRegister(): boolean {
+  return process.env.REQUIRE_PHONE_ON_REGISTER !== 'false';
+}
 
 export interface RegisterTenantInput {
   networkName: string;
@@ -40,6 +50,7 @@ export interface RegisterTenantOutput {
     fullName: string;
     email: string | null;
     phone: string | null;
+    phoneE164?: string | null;
     role: string;
     tenantId: string;
   };
@@ -57,9 +68,22 @@ export class RegisterTenantUseCase {
     const trimmedAdminFullName = input.adminFullName.trim();
     const trimmedUsername = input.username.trim();
     const trimmedEmail = input.email.trim().toLowerCase();
-    const trimmedPhone = input.phone?.trim() || null;
+    const rawPhone = input.phone?.trim() || '';
 
-    // 1. Global uniqueness check: Username across all tenants
+    // 0. Phone validation & E.164 normalization (default required via REQUIRE_PHONE_ON_REGISTER=true)
+    let normalizedPhone: string | null = null;
+    if (!rawPhone) {
+      if (isPhoneRequiredOnRegister()) {
+        throw new InvalidPhoneException('رقم الهاتف مطلوب للتسجيل');
+      }
+    } else {
+      normalizedPhone = normalizePhone(rawPhone);
+      if (!normalizedPhone) {
+        throw new InvalidPhoneException();
+      }
+    }
+
+    // 1. Global uniqueness check: Username across all tenants (select: { id: true } for schema safety)
     const existingByUsername = await this.prisma.user.findFirst({
       where: {
         username: {
@@ -67,6 +91,7 @@ export class RegisterTenantUseCase {
           mode: 'insensitive',
         },
       },
+      select: { id: true },
     });
 
     if (existingByUsername) {
@@ -84,6 +109,7 @@ export class RegisterTenantUseCase {
           mode: 'insensitive',
         },
       },
+      select: { id: true },
     });
 
     if (existingByEmail) {
@@ -106,6 +132,9 @@ export class RegisterTenantUseCase {
     const trialDays = platformSettings?.defaultTrialDays ?? 7;
     const trialEndsAt = new Date(Date.now() + trialDays * 24 * 60 * 60 * 1000);
 
+    // Probe optional user OTP columns BEFORE entering $transaction to avoid Postgres 25P02
+    const userOtpColsAvailable = await hasUserOtpColumns(this.prisma);
+
     // 6. Atomically provision Tenant and initial TENANT_ADMIN user
     const { tenant, user } = await this.prisma.$transaction(async (tx) => {
       const createdTenant = await tx.tenant.create({
@@ -114,7 +143,7 @@ export class RegisterTenantUseCase {
           name: trimmedNetworkName,
           slug: uniqueSlug,
           contactEmail: trimmedEmail,
-          contactPhone: trimmedPhone,
+          contactPhone: normalizedPhone,
           currency: 'SDG',
           status: 'ACTIVE',
           subscriptionStatus: 'TRIAL',
@@ -124,19 +153,23 @@ export class RegisterTenantUseCase {
         },
       });
 
-      const createdUser = await tx.user.create({
-        data: {
+      const createdUser = await createUserWithOtpFallback<any>(
+        this.prisma,
+        {
           id: crypto.randomUUID(),
           tenantId: createdTenant.id,
           username: trimmedUsername,
           email: trimmedEmail,
           passwordHash,
           fullName: trimmedAdminFullName,
-          phone: trimmedPhone,
+          phone: normalizedPhone,
+          phoneE164: normalizedPhone,
           role: 'TENANT_ADMIN',
           status: 'ACTIVE',
         },
-      });
+        tx,
+        userOtpColsAvailable
+      );
 
       return { tenant: createdTenant, user: createdUser };
     });
@@ -180,6 +213,7 @@ export class RegisterTenantUseCase {
         fullName: user.fullName,
         email: user.email,
         phone: user.phone,
+        phoneE164: user.phoneE164 ?? normalizedPhone,
         role: user.role,
         tenantId: user.tenantId,
       },

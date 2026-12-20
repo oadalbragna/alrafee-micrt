@@ -37,6 +37,7 @@ export async function seedDefaultUser(tenantId: string, db: SeedDbClient = prism
   const DEFAULT_ADMIN_USERNAME = 'admin';
   let user = await db.user.findFirst({
     where: { tenantId, username: DEFAULT_ADMIN_USERNAME },
+    select: { id: true, passwordHash: true },
   });
 
   if (!user) {
@@ -52,6 +53,7 @@ export async function seedDefaultUser(tenantId: string, db: SeedDbClient = prism
         role: 'TENANT_ADMIN',
         status: 'ACTIVE',
       },
+      select: { id: true, passwordHash: true },
     });
 
     console.log('\n======================================================================');
@@ -72,6 +74,7 @@ export async function seedDefaultUser(tenantId: string, db: SeedDbClient = prism
         passwordHash,
         status: 'ACTIVE',
       },
+      select: { id: true, passwordHash: true },
     });
 
     console.log('\n======================================================================');
@@ -94,11 +97,13 @@ export async function seedSuperAdminUser(
   const SUPER_ADMIN_EMAIL = 'alrafeaalimam@gmail.com';
   let user = await db.user.findFirst({
     where: { tenantId: platformTenantId, username: SUPER_ADMIN_USERNAME },
+    select: { id: true, email: true },
   });
 
   if (!user) {
     const emailTaken = await db.user.findFirst({
       where: { tenantId: platformTenantId, email: SUPER_ADMIN_EMAIL },
+      select: { id: true },
     });
     const envPassword = process.env.SUPER_ADMIN_PASSWORD?.trim();
     const rawPassword = envPassword && envPassword.length >= 8 ? envPassword : generateStrongPassword(20);
@@ -114,6 +119,7 @@ export async function seedSuperAdminUser(
         role: 'SUPER_ADMIN',
         status: 'ACTIVE',
       },
+      select: { id: true, email: true },
     });
 
     console.log('\n======================================================================');
@@ -132,6 +138,7 @@ export async function seedSuperAdminUser(
       user = await db.user.update({
         where: { id: user.id },
         data: { passwordHash, status: 'ACTIVE' },
+        select: { id: true, email: true },
       });
       console.log(`[Seed Auth] SUPER_ADMIN password successfully updated from SUPER_ADMIN_PASSWORD env.`);
     }
@@ -139,11 +146,13 @@ export async function seedSuperAdminUser(
     if (user.email !== SUPER_ADMIN_EMAIL) {
       const emailTaken = await db.user.findFirst({
         where: { tenantId: platformTenantId, email: SUPER_ADMIN_EMAIL, id: { not: user.id } },
+        select: { id: true },
       });
       if (!emailTaken) {
         user = await db.user.update({
           where: { id: user.id },
           data: { email: SUPER_ADMIN_EMAIL },
+          select: { id: true, email: true },
         });
       }
     }

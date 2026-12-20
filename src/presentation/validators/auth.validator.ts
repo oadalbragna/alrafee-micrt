@@ -48,4 +48,18 @@ export const deleteAccountSchema = z.object({
 
 export type DeleteAccountInputDto = z.infer<typeof deleteAccountSchema>;
 
+export const sendPhoneOtpSchema = z.object({
+  phone: z.string().trim().optional(),
+  locale: z.string().trim().optional(),
+});
+
+export type SendPhoneOtpInputDto = z.infer<typeof sendPhoneOtpSchema>;
+
+export const verifyPhoneOtpSchema = z.object({
+  otpCode: z.string().trim().length(6, 'كود التحقق يجب أن يتكون من 6 أرقام'),
+  phone: z.string().trim().optional(),
+});
+
+export type VerifyPhoneOtpInputDto = z.infer<typeof verifyPhoneOtpSchema>;
+
 

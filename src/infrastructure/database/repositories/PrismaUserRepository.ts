@@ -12,12 +12,19 @@ import {
   User,
   CreateStaffUserInput,
 } from '../../../application/interfaces/IUserRepository.js';
+import {
+  findUserFirstSafe,
+  findUserUniqueSafe,
+  findUsersManySafe,
+  updateUserSafe,
+  createUserWithOtpFallback,
+} from '../otpSchemaFallback.js';
 
 export class PrismaUserRepository implements IUserRepository {
   constructor(private readonly prisma: PrismaClient = defaultPrisma) {}
 
   async findByUsername(username: string): Promise<User | null> {
-    const user = await this.prisma.user.findFirst({
+    const user = await findUserFirstSafe(this.prisma, {
       where: { username },
     });
 
@@ -27,7 +34,7 @@ export class PrismaUserRepository implements IUserRepository {
 
   async findByIdentifier(identifier: string): Promise<User | null> {
     const trimmed = identifier.trim();
-    const user = await this.prisma.user.findFirst({
+    const user = await findUserFirstSafe(this.prisma, {
       where: {
         OR: [
           { username: { equals: trimmed, mode: 'insensitive' } },
@@ -41,7 +48,7 @@ export class PrismaUserRepository implements IUserRepository {
   }
 
   async findById(id: string): Promise<User | null> {
-    const user = await this.prisma.user.findUnique({
+    const user = await findUserUniqueSafe(this.prisma, {
       where: { id },
     });
 
@@ -50,7 +57,7 @@ export class PrismaUserRepository implements IUserRepository {
   }
 
   async findByIdAndTenant(id: string, tenantId: string): Promise<User | null> {
-    const user = await this.prisma.user.findFirst({
+    const user = await findUserFirstSafe(this.prisma, {
       where: { id, tenantId },
     });
 
@@ -62,7 +69,7 @@ export class PrismaUserRepository implements IUserRepository {
     tenantId: string,
     username: string
   ): Promise<User | null> {
-    const user = await this.prisma.user.findFirst({
+    const user = await findUserFirstSafe(this.prisma, {
       where: { tenantId, username },
     });
 
@@ -71,7 +78,7 @@ export class PrismaUserRepository implements IUserRepository {
   }
 
   async updateLastLogin(id: string, ip?: string): Promise<void> {
-    await this.prisma.user.update({
+    await updateUserSafe(this.prisma, {
       where: { id },
       data: {
         lastLoginAt: new Date(),
@@ -81,25 +88,23 @@ export class PrismaUserRepository implements IUserRepository {
   }
 
   async createStaffUser(input: CreateStaffUserInput): Promise<User> {
-    const user = await this.prisma.user.create({
-      data: {
-        id: input.id ?? crypto.randomUUID(),
-        tenantId: input.tenantId,
-        username: input.username,
-        email: input.email ?? null,
-        passwordHash: input.passwordHash,
-        fullName: input.fullName,
-        phone: input.phone ?? null,
-        role: input.role as any,
-        status: 'ACTIVE',
-      },
+    const user = await createUserWithOtpFallback<any>(this.prisma, {
+      id: input.id ?? crypto.randomUUID(),
+      tenantId: input.tenantId,
+      username: input.username,
+      email: input.email ?? null,
+      passwordHash: input.passwordHash,
+      fullName: input.fullName,
+      phone: input.phone ?? null,
+      role: input.role as any,
+      status: 'ACTIVE',
     });
 
     return this.mapToUser(user);
   }
 
   async findAllByTenant(tenantId: string): Promise<User[]> {
-    const users = await this.prisma.user.findMany({
+    const users = await findUsersManySafe(this.prisma, {
       where: { tenantId },
       orderBy: { createdAt: 'desc' },
     });
@@ -108,7 +113,7 @@ export class PrismaUserRepository implements IUserRepository {
   }
 
   async updateRole(id: string, _tenantId: string, role: string): Promise<User> {
-    const user = await this.prisma.user.update({
+    const user = await updateUserSafe(this.prisma, {
       where: { id },
       data: {
         role: role as any,
@@ -119,7 +124,7 @@ export class PrismaUserRepository implements IUserRepository {
   }
 
   async deactivateUser(id: string, _tenantId: string): Promise<User> {
-    const user = await this.prisma.user.update({
+    const user = await updateUserSafe(this.prisma, {
       where: { id },
       data: {
         status: 'INACTIVE',
@@ -138,6 +143,8 @@ export class PrismaUserRepository implements IUserRepository {
       passwordHash: user.passwordHash,
       fullName: user.fullName,
       phone: user.phone,
+      phoneE164: user.phoneE164 ?? null,
+      phoneVerifiedAt: user.phoneVerifiedAt ?? null,
       role: user.role,
       status: user.status,
       createdAt: user.createdAt,

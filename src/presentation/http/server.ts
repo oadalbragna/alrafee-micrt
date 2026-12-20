@@ -21,9 +21,11 @@ import { notificationRoutes } from './routes/notification.routes.js';
 import { legalRoutes } from './routes/legal.routes.js';
 import { maintenanceMiddleware } from './middlewares/maintenanceMiddleware.js';
 import { IExchangeRateService } from '../../application/interfaces/IExchangeRateService.js';
+import type { OtpService } from '../../application/services/OtpService.js';
 
 export interface BuildAppOptions {
   exchangeRateService?: IExchangeRateService | undefined;
+  otpService?: OtpService | undefined;
 }
 
 export async function buildApp(options: BuildAppOptions = {}) {
@@ -69,7 +71,10 @@ export async function buildApp(options: BuildAppOptions = {}) {
   await app.register(legalRoutes);
 
   // API v1 Auth Routes (Public)
-  await app.register(authRoutes, { prefix: '/api/v1/auth' });
+  await app.register(authRoutes, {
+    prefix: '/api/v1/auth',
+    ...(options.otpService ? { otpService: options.otpService } : {}),
+  });
 
   // API v1 Public Settings Routes
   await app.register(settingsRoutes, { prefix: '/api/v1/settings' });

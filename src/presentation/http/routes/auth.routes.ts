@@ -4,11 +4,18 @@
 // Presentation Route: Authentication Endpoints (Rule 14, Rule 19)
 // ============================================================================
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FastifyInstance, FastifyPluginAsync } from 'fastify';
-import { loginSchema, forgotPasswordSchema, resetPasswordSchema, verifyDeviceOtpSchema, deleteAccountSchema } from '../../validators/auth.validator.js';
+import { FastifyInstance, FastifyPluginAsync, FastifyReply } from 'fastify';
+import {
+  loginSchema,
+  forgotPasswordSchema,
+  resetPasswordSchema,
+  verifyDeviceOtpSchema,
+  deleteAccountSchema,
+  sendPhoneOtpSchema,
+  verifyPhoneOtpSchema,
+} from '../../validators/auth.validator.js';
 import { registerSchema } from '../../validators/register.validator.js';
 import { LoginUseCase } from '../../../application/use-cases/auth/LoginUseCase.js';
 import { VerifyDeviceOtpUseCase } from '../../../application/use-cases/auth/VerifyDeviceOtpUseCase.js';
@@ -16,32 +23,108 @@ import { RegisterTenantUseCase } from '../../../application/use-cases/auth/Regis
 import { RequestPasswordResetUseCase } from '../../../application/use-cases/auth/RequestPasswordResetUseCase.js';
 import { ResetPasswordWithOtpUseCase } from '../../../application/use-cases/auth/ResetPasswordWithOtpUseCase.js';
 import { DeleteOwnAccountUseCase, ForbiddenAccountDeletionException } from '../../../application/use-cases/auth/DeleteOwnAccountUseCase.js';
+import { OtpService } from '../../../application/services/OtpService.js';
 import { PrismaUserRepository } from '../../../infrastructure/database/repositories/PrismaUserRepository.js';
 import { AuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
 import { InvalidCredentialsException } from '../../../domain/exceptions/InvalidCredentialsException.js';
 import { InactiveUserException } from '../../../domain/exceptions/InactiveUserException.js';
 import { PendingApprovalException } from '../../../domain/exceptions/PendingApprovalException.js';
 import { ConflictException } from '../../../domain/exceptions/ConflictException.js';
-import { InvalidOtpException } from '../../../domain/exceptions/OtpExceptions.js';
+import {
+  InvalidOtpException,
+  InvalidPhoneException,
+  OtpLockedException,
+  OtpRateLimitedException,
+  OtpSendFailedException,
+} from '../../../domain/exceptions/OtpExceptions.js';
 import { MaintenanceException } from '../../../domain/exceptions/MaintenanceException.js';
+import { maskPhone, normalizePhone } from '../../../domain/utils/phoneNormalizer.js';
 import { authMiddleware } from '../middlewares/authMiddleware.js';
 import { prisma } from '../../../infrastructure/database/prisma.js';
+import {
+  findUserUniqueSafe,
+  updateUserPhoneWithFallback,
+  updateUserSafe,
+} from '../../../infrastructure/database/otpSchemaFallback.js';
 import { verifyTempToken } from '../../../infrastructure/security/jwt.js';
-import { defaultEmailService } from '../../../infrastructure/email/EmailService.js';
-import { hashPassword } from '../../../infrastructure/security/password.js';
 import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
 
-export const authRoutes: FastifyPluginAsync = async (
-  fastify: FastifyInstance
+export interface AuthRoutesOptions {
+  otpService?: OtpService | undefined;
+}
+
+function trySendOtpError(err: any, reply: FastifyReply): boolean {
+  if (err instanceof OtpLockedException || err?.code === 'OTP_LOCKED') {
+    const retryAfterSeconds = Number(err.retryAfterSeconds) || 900;
+    reply
+      .header('Retry-After', String(retryAfterSeconds))
+      .status(429)
+      .send({
+        success: false,
+        errorCode: 'OTP_LOCKED',
+        errorMessage: err.message,
+        retryAfterSeconds,
+      });
+    return true;
+  }
+
+  if (err instanceof OtpRateLimitedException || err?.code === 'OTP_RATE_LIMITED') {
+    const retryAfterSeconds = Number(err.retryAfterSeconds) || 60;
+    reply
+      .header('Retry-After', String(retryAfterSeconds))
+      .status(429)
+      .send({
+        success: false,
+        errorCode: 'OTP_RATE_LIMITED',
+        errorMessage: err.message,
+        retryAfterSeconds,
+      });
+    return true;
+  }
+
+  if (err instanceof OtpSendFailedException || err?.code === 'OTP_SEND_FAILED') {
+    reply.status(503).send({
+      success: false,
+      errorCode: 'OTP_SEND_FAILED',
+      errorMessage: err.message,
+    });
+    return true;
+  }
+
+  if (err instanceof InvalidPhoneException || err?.code === 'INVALID_PHONE') {
+    reply.status(400).send({
+      success: false,
+      errorCode: 'INVALID_PHONE',
+      errorMessage: err.message,
+    });
+    return true;
+  }
+
+  if (err instanceof InvalidOtpException || err?.code === 'INVALID_OR_EXPIRED_OTP') {
+    reply.status(400).send({
+      success: false,
+      errorCode: 'INVALID_OR_EXPIRED_OTP',
+      errorMessage: err.message,
+    });
+    return true;
+  }
+
+  return false;
+}
+
+export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
+  fastify: FastifyInstance,
+  options: AuthRoutesOptions
 ): Promise<void> => {
   const userRepository = new PrismaUserRepository();
   const auditLogger = new AuditLogger();
-  const loginUseCase = new LoginUseCase(userRepository, auditLogger);
-  const verifyDeviceOtpUseCase = new VerifyDeviceOtpUseCase(undefined, auditLogger);
-  const registerTenantUseCase = new RegisterTenantUseCase(undefined, auditLogger);
-  const requestPasswordResetUseCase = new RequestPasswordResetUseCase();
-  const resetPasswordWithOtpUseCase = new ResetPasswordWithOtpUseCase(undefined, auditLogger);
-  const deleteOwnAccountUseCase = new DeleteOwnAccountUseCase(undefined, auditLogger);
+  const otpService = options.otpService ?? new OtpService(prisma);
+  const loginUseCase = new LoginUseCase(userRepository, auditLogger, prisma, undefined, otpService);
+  const verifyDeviceOtpUseCase = new VerifyDeviceOtpUseCase(prisma, auditLogger, otpService);
+  const registerTenantUseCase = new RegisterTenantUseCase(prisma, auditLogger);
+  const requestPasswordResetUseCase = new RequestPasswordResetUseCase(prisma, undefined, otpService);
+  const resetPasswordWithOtpUseCase = new ResetPasswordWithOtpUseCase(prisma, auditLogger, otpService);
+  const deleteOwnAccountUseCase = new DeleteOwnAccountUseCase(prisma, auditLogger);
 
   // --------------------------------------------------------------------------
   // POST /api/v1/auth/login
@@ -126,6 +209,10 @@ export const authRoutes: FastifyPluginAsync = async (
         });
       }
 
+      if (trySendOtpError(err, reply)) {
+        return;
+      }
+
       fastify.log.error(err, 'Unexpected login error');
       return reply.status(500).send({
         success: false,
@@ -175,6 +262,10 @@ export const authRoutes: FastifyPluginAsync = async (
         });
       }
 
+      if (trySendOtpError(err, reply)) {
+        return;
+      }
+
       fastify.log.error(err, 'Unexpected registration error');
       return reply.status(500).send({
         success: false,
@@ -203,6 +294,7 @@ export const authRoutes: FastifyPluginAsync = async (
     try {
       const result = await requestPasswordResetUseCase.execute({
         email: parseResult.data.email,
+        ip: request.ip,
       });
 
       return reply.status(200).send({
@@ -210,6 +302,10 @@ export const authRoutes: FastifyPluginAsync = async (
         data: result,
       });
     } catch (err: any) {
+      if (trySendOtpError(err, reply)) {
+        return;
+      }
+
       fastify.log.error(err, 'Unexpected forgot-password error');
       return reply.status(500).send({
         success: false,
@@ -240,6 +336,7 @@ export const authRoutes: FastifyPluginAsync = async (
         email: parseResult.data.email,
         otpCode: parseResult.data.otpCode,
         newPassword: parseResult.data.newPassword,
+        ip: request.ip,
       });
 
       return reply.status(200).send({
@@ -247,12 +344,8 @@ export const authRoutes: FastifyPluginAsync = async (
         data: result,
       });
     } catch (err: any) {
-      if (err instanceof InvalidOtpException || err.code === 'INVALID_OR_EXPIRED_OTP') {
-        return reply.status(400).send({
-          success: false,
-          errorCode: 'INVALID_OR_EXPIRED_OTP',
-          errorMessage: err.message,
-        });
+      if (trySendOtpError(err, reply)) {
+        return;
       }
 
       fastify.log.error(err, 'Unexpected reset-password error');
@@ -295,12 +388,8 @@ export const authRoutes: FastifyPluginAsync = async (
         data: result,
       });
     } catch (err: any) {
-      if (err instanceof InvalidOtpException || err.code === 'INVALID_OR_EXPIRED_OTP') {
-        return reply.status(400).send({
-          success: false,
-          errorCode: 'INVALID_OR_EXPIRED_OTP',
-          errorMessage: err.message,
-        });
+      if (trySendOtpError(err, reply)) {
+        return;
       }
 
       if (err instanceof InactiveUserException || err.name === 'InactiveUserException') {
@@ -322,11 +411,12 @@ export const authRoutes: FastifyPluginAsync = async (
 
   // --------------------------------------------------------------------------
   // POST /api/v1/auth/resend-device-otp
-  // Resend OTP for new device login with 60-second cooldown rate limit
+  // Resend OTP for new device login via hardened OtpService (60s cooldown,
+  // 5/hr user, 10/hr IP, daily cap, HMAC-SHA256+salt, fail-closed)
   // --------------------------------------------------------------------------
   fastify.post('/resend-device-otp', async (request, reply) => {
     const body = (request.body as any) || {};
-    const { tempToken, deviceLabel } = body;
+    const { tempToken } = body;
 
     if (!tempToken || typeof tempToken !== 'string') {
       return reply.status(400).send({
@@ -348,11 +438,11 @@ export const authRoutes: FastifyPluginAsync = async (
     }
 
     try {
-      const user = await prisma.user.findUnique({
+      const user = await findUserUniqueSafe(prisma, {
         where: { id: payload.userId },
       });
 
-      if (!user || user.status !== 'ACTIVE' || !user.email) {
+      if (!user || user.status !== 'ACTIVE' || (!user.email && !user.phoneE164)) {
         return reply.status(404).send({
           success: false,
           errorCode: 'USER_NOT_FOUND',
@@ -360,69 +450,181 @@ export const authRoutes: FastifyPluginAsync = async (
         });
       }
 
-      // 60-second cooldown rate limit
-      const lastOtp = await prisma.loginOtp.findFirst({
-        where: { userId: user.id },
-        orderBy: { createdAt: 'desc' },
+      const otpResult = await otpService.issueAndSendOtp({
+        userId: user.id,
+        purpose: 'LOGIN_DEVICE',
+        email: user.email ?? null,
+        phoneE164: user.phoneE164 ?? null,
+        phoneVerifiedAt: user.phoneVerifiedAt ?? null,
+        ip: request.ip || 'unknown',
       });
-
-      if (lastOtp && Date.now() - lastOtp.createdAt.getTime() < 60 * 1000) {
-        const remainingSeconds = Math.ceil((60 * 1000 - (Date.now() - lastOtp.createdAt.getTime())) / 1000);
-        return reply.status(429).send({
-          success: false,
-          errorCode: 'RATE_LIMIT_EXCEEDED',
-          errorMessage: `يرجى الانتظار ${remainingSeconds} ثانية قبل طلب رمز جديد`,
-        });
-      }
-
-      // Invalidate previous unused OTPs for this user
-      await prisma.loginOtp.updateMany({
-        where: { userId: user.id, used: false },
-        data: { used: true },
-      });
-
-      const otpCode = crypto.randomInt(100000, 1000000).toString();
-      const otpHash = await hashPassword(otpCode);
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-      await prisma.loginOtp.create({
-        data: {
-          userId: user.id,
-          otpHash,
-          expiresAt,
-          used: false,
-        },
-      });
-
-      let emailSent = false;
-      try {
-        emailSent = await defaultEmailService.sendDeviceVerificationOtpEmail(
-          user.email,
-          otpCode,
-          deviceLabel
-        );
-      } catch (emailErr) {
-        fastify.log.error(emailErr, 'Failed to resend device verification email');
-      }
-
-      if (!emailSent && process.env.NODE_ENV !== 'test') {
-        return reply.status(502).send({
-          success: false,
-          errorCode: 'EMAIL_DELIVERY_FAILED',
-          errorMessage: 'فشل إرسال رمز التحقق إلى بريدك الإلكتروني. تأكد من إعدادات الخادم أو حاول لاحقاً',
-        });
-      }
 
       return reply.status(200).send({
         success: true,
-        message: 'تم إرسال رمز تحقق جديد إلى بريدك الإلكتروني بنجاح',
+        channel: otpResult.channel,
+        message:
+          otpResult.channel === 'WHATSAPP'
+            ? 'تم إرسال رمز تحقق جديد عبر واتساب بنجاح'
+            : 'تم إرسال رمز تحقق جديد إلى بريدك الإلكتروني بنجاح',
       });
     } catch (err: any) {
+      if (trySendOtpError(err, reply)) {
+        return;
+      }
+
       fastify.log.error(err, 'Unexpected resend-device-otp error');
       return reply.status(500).send({
         success: false,
         errorCode: 'INTERNAL_ERROR',
         errorMessage: 'حدث خطأ أثناء إعادة إرسال رمز التحقق',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/v1/auth/phone/send-otp
+  // Authenticated profile phone verification: send OTP via OtpService
+  // --------------------------------------------------------------------------
+  fastify.post('/phone/send-otp', { preHandler: authMiddleware }, async (request, reply) => {
+    const parseResult = sendPhoneOtpSchema.safeParse(request.body ?? {});
+
+    if (!parseResult.success) {
+      return reply.status(400).send({
+        success: false,
+        errorCode: 'VALIDATION_ERROR',
+        errorMessage: 'بيانات طلب التحقق من الهاتف غير صالحة',
+        details: parseResult.error.flatten().fieldErrors,
+      });
+    }
+
+    try {
+      const { userId } = request.user!;
+      const user = await findUserUniqueSafe(prisma, {
+        where: { id: userId },
+      });
+
+      if (!user || user.status !== 'ACTIVE') {
+        return reply.status(404).send({
+          success: false,
+          errorCode: 'USER_NOT_FOUND',
+          errorMessage: 'المستخدم غير موجود',
+        });
+      }
+
+      const rawPhone = parseResult.data.phone ?? user.phoneE164 ?? user.phone ?? '';
+      const normalizedPhone = normalizePhone(rawPhone);
+      if (!normalizedPhone) {
+        throw new InvalidPhoneException();
+      }
+
+      const otpResult = await otpService.issueAndSendOtp({
+        userId: user.id,
+        purpose: 'PHONE_VERIFY',
+        email: user.email ?? null,
+        phoneE164: normalizedPhone,
+        phoneVerifiedAt: null,
+        ip: request.ip || 'unknown',
+        locale: parseResult.data.locale,
+      });
+
+      return reply.status(200).send({
+        success: true,
+        data: {
+          channel: otpResult.channel,
+          fallbackUsed: otpResult.fallbackUsed,
+          phoneMasked: maskPhone(normalizedPhone),
+          expiresAt: otpResult.expiresAt.toISOString(),
+        },
+        message:
+          otpResult.channel === 'WHATSAPP'
+            ? 'تم إرسال رمز توثيق الهاتف عبر واتساب بنجاح'
+            : 'تم إرسال رمز توثيق الهاتف إلى بريدك الإلكتروني بنجاح',
+      });
+    } catch (err: any) {
+      if (trySendOtpError(err, reply)) {
+        return;
+      }
+
+      fastify.log.error(err, 'Unexpected phone/send-otp error');
+      return reply.status(500).send({
+        success: false,
+        errorCode: 'INTERNAL_ERROR',
+        errorMessage: 'حدث خطأ أثناء إرسال رمز توثيق الهاتف',
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/v1/auth/phone/verify
+  // Authenticated profile phone verification: verify OTP & mark phone verified
+  // --------------------------------------------------------------------------
+  fastify.post('/phone/verify', { preHandler: authMiddleware }, async (request, reply) => {
+    const parseResult = verifyPhoneOtpSchema.safeParse(request.body ?? {});
+
+    if (!parseResult.success) {
+      return reply.status(400).send({
+        success: false,
+        errorCode: 'VALIDATION_ERROR',
+        errorMessage: 'بيانات توثيق الهاتف غير صالحة',
+        details: parseResult.error.flatten().fieldErrors,
+      });
+    }
+
+    try {
+      const { userId, tenantId } = request.user!;
+      let normalizedPhone: string | null = null;
+      if (parseResult.data.phone !== undefined && parseResult.data.phone.trim() !== '') {
+        normalizedPhone = normalizePhone(parseResult.data.phone);
+        if (!normalizedPhone) {
+          throw new InvalidPhoneException();
+        }
+      }
+
+      const verifyResult = await otpService.verifyOtp({
+        userId,
+        phoneE164: normalizedPhone,
+        purpose: 'PHONE_VERIFY',
+        code: parseResult.data.otpCode,
+        ip: request.ip || 'unknown',
+      });
+
+      const verifiedPhone = verifyResult.phoneE164 || normalizedPhone;
+      const phoneVerifiedAt = new Date();
+
+      await updateUserPhoneWithFallback(prisma, userId, {
+        ...(verifiedPhone ? { phone: verifiedPhone, phoneE164: verifiedPhone } : {}),
+        phoneVerifiedAt,
+      });
+
+      await auditLogger.log(
+        tenantId,
+        userId,
+        'UPDATE',
+        'User',
+        userId,
+        `Phone number verified (${maskPhone(verifiedPhone) ?? 'unknown'})`,
+        'SUCCESS'
+      );
+
+      return reply.status(200).send({
+        success: true,
+        data: {
+          phone: verifiedPhone,
+          phoneE164: verifiedPhone,
+          phoneVerifiedAt: phoneVerifiedAt.toISOString(),
+        },
+        message: 'تم توثيق رقم الهاتف بنجاح',
+      });
+    } catch (err: any) {
+      if (trySendOtpError(err, reply)) {
+        return;
+      }
+
+      fastify.log.error(err, 'Unexpected phone/verify error');
+      return reply.status(500).send({
+        success: false,
+        errorCode: 'INTERNAL_ERROR',
+        errorMessage: 'حدث خطأ أثناء توثيق رقم الهاتف',
       });
     }
   });
@@ -434,7 +636,7 @@ export const authRoutes: FastifyPluginAsync = async (
   fastify.get('/me', { preHandler: authMiddleware }, async (request, reply) => {
     try {
       const { userId } = request.user!;
-      const user = await prisma.user.findUnique({
+      const user = await findUserUniqueSafe(prisma, {
         where: { id: userId },
         include: { tenant: { select: { name: true, slug: true } } },
       });
@@ -455,6 +657,8 @@ export const authRoutes: FastifyPluginAsync = async (
           fullName: user.fullName,
           email: user.email,
           phone: user.phone,
+          phoneE164: user.phoneE164 ?? null,
+          phoneVerifiedAt: user.phoneVerifiedAt ?? null,
           avatarUrl: user.avatarUrl,
           role: user.role,
           status: user.status,
@@ -589,7 +793,7 @@ export const authRoutes: FastifyPluginAsync = async (
         });
       }
 
-      const updated = await prisma.user.update({
+      const updated = await updateUserSafe(prisma, {
         where: { id: userId },
         data: { avatarUrl: savedUrl },
         include: { tenant: { select: { name: true, slug: true } } },
@@ -672,7 +876,7 @@ export const authRoutes: FastifyPluginAsync = async (
         }
       }
 
-      const updated = await prisma.user.update({
+      const updated = await updateUserSafe(prisma, {
         where: { id: userId },
         data: dataToUpdate,
         include: { tenant: { select: { name: true, slug: true } } },
