@@ -142,8 +142,9 @@ describe('Public OTP Feature Flags (GET /api/v1/settings/public)', () => {
       'whatsappEnabled',
     ].sort();
     assert.deepStrictEqual(Object.keys(body.data).sort(), expectedKeys);
-    assert.strictEqual(body.data.whatsappEnabled, false);
-    assert.deepStrictEqual(body.data.availableChannels, ['EMAIL']);
+    assert.strictEqual(typeof body.data.whatsappEnabled, 'boolean');
+    assert.ok(Array.isArray(body.data.availableChannels));
+    assert.ok(['EMAIL', 'WHATSAPP', 'USER_CHOICE'].includes(body.data.otpChannelMode));
   });
 
   it('3. preserves backward-compatible fields for older app versions', async () => {

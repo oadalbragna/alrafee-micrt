@@ -14,8 +14,6 @@ import {
   OtpRateLimitedException,
 } from '../../../domain/exceptions/OtpExceptions.js';
 import { findUserFirstSafe } from '../../../infrastructure/database/otpSchemaFallback.js';
-import { resolveEffectiveOtpDeliveryMode } from '../settings/GetPublicSettingsUseCase.js';
-import { OTP_DELIVERY_MODES } from '../../interfaces/IOtpProvider.js';
 
 export interface RequestPasswordResetInput {
   email: string;
@@ -74,7 +72,6 @@ export class RequestPasswordResetUseCase {
     // Fail-closed on delivery failure (OtpSendFailedException propagates).
     // Silently return generic message on per-user cooldown/hourly/lock to avoid leaking account existence.
     try {
-      const effectiveMode = await resolveEffectiveOtpDeliveryMode(this.prisma);
       await this.otpService.issueAndSendOtp({
         userId: user.id,
         purpose: 'PASSWORD_RESET',
@@ -82,10 +79,6 @@ export class RequestPasswordResetUseCase {
         phoneE164: user.phoneE164 ?? null,
         phoneVerifiedAt: user.phoneVerifiedAt ?? null,
         ip: clientIp,
-        preferredMode:
-          effectiveMode === OTP_DELIVERY_MODES.EMAIL
-            ? OTP_DELIVERY_MODES.EMAIL
-            : undefined,
       });
     } catch (err) {
       if (err instanceof OtpRateLimitedException || err instanceof OtpLockedException) {

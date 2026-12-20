@@ -61,9 +61,16 @@ export function isMissingOtpSchemaError(error: unknown): boolean {
  * When absent, WhatsApp orchestration MUST fail closed (disabled) while Email remains intact.
  */
 export async function hasOrchestratedOtpTables(prisma: PrismaClient): Promise<boolean> {
+  const anyPrisma = prisma as any;
+  if (
+    typeof anyPrisma?.otpRequest?.findFirst !== 'function' ||
+    typeof anyPrisma?.otpWhatsappState?.findFirst !== 'function'
+  ) {
+    return false;
+  }
   try {
-    await (prisma as any).otpRequest.findFirst({ select: { id: true } });
-    await (prisma as any).otpWhatsappState.findFirst({ select: { id: true } });
+    await anyPrisma.otpRequest.findFirst({ select: { id: true } });
+    await anyPrisma.otpWhatsappState.findFirst({ select: { id: true } });
     return true;
   } catch (err) {
     if (isMissingOtpSchemaError(err)) {

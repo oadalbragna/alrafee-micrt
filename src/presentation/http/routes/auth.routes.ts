@@ -36,7 +36,6 @@ import {
   defaultMsg91WidgetClient,
   type IMsg91WidgetClient,
 } from '../../../infrastructure/otp/Msg91WidgetClient.js';
-import { resolveEffectiveOtpDeliveryMode } from '../../../application/use-cases/settings/GetPublicSettingsUseCase.js';
 import { PrismaUserRepository } from '../../../infrastructure/database/repositories/PrismaUserRepository.js';
 import { AuditLogger } from '../../../infrastructure/logging/AuditLogger.js';
 import { InvalidCredentialsException } from '../../../domain/exceptions/InvalidCredentialsException.js';
@@ -525,7 +524,6 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         });
       }
 
-      const effectiveMode = await resolveEffectiveOtpDeliveryMode(prisma);
       const otpResult = await otpService.issueAndSendOtp({
         userId: user.id,
         purpose: 'LOGIN_DEVICE',
@@ -533,10 +531,6 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         phoneE164: user.phoneE164 ?? null,
         phoneVerifiedAt: user.phoneVerifiedAt ?? null,
         ip: request.ip || 'unknown',
-        preferredMode:
-          effectiveMode === OTP_DELIVERY_MODES.EMAIL
-            ? OTP_DELIVERY_MODES.EMAIL
-            : undefined,
       });
 
       return reply.status(200).send({
@@ -597,7 +591,6 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         throw new InvalidPhoneException();
       }
 
-      const effectiveMode = await resolveEffectiveOtpDeliveryMode(prisma);
       const otpResult = await otpService.issueAndSendOtp({
         userId: user.id,
         purpose: 'PHONE_VERIFY',
@@ -606,10 +599,6 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         phoneVerifiedAt: null,
         ip: request.ip || 'unknown',
         locale: parseResult.data.locale,
-        preferredMode:
-          effectiveMode === OTP_DELIVERY_MODES.EMAIL
-            ? OTP_DELIVERY_MODES.EMAIL
-            : undefined,
       });
 
       return reply.status(200).send({

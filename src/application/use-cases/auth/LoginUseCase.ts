@@ -280,10 +280,6 @@ export class LoginUseCase {
           phoneE164: user.phoneE164 ?? null,
           phoneVerifiedAt: user.phoneVerifiedAt ?? null,
           ip: input.ip || 'unknown',
-          preferredMode:
-            channelStatus.otpChannelMode === OTP_DELIVERY_MODES.EMAIL
-              ? OTP_DELIVERY_MODES.EMAIL
-              : undefined,
         });
 
         const tempToken = signTempToken({
