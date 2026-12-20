@@ -51,3 +51,42 @@ export class InvalidPhoneException extends Error {
     this.name = 'InvalidPhoneException';
   }
 }
+
+export class OtpChannelUnavailableException extends Error {
+  public readonly code = 'OTP_CHANNEL_UNAVAILABLE';
+  public readonly suggestedChannel: string | undefined;
+
+  constructor(
+    message = 'قناة التحقق المطلوبة غير متاحة حالياً. يمكنك استخدام البريد الإلكتروني',
+    suggestedChannel: string | undefined = 'EMAIL'
+  ) {
+    super(message);
+    this.name = 'OtpChannelUnavailableException';
+    this.suggestedChannel = suggestedChannel;
+  }
+}
+
+export class OtpWhatsappBlockedException extends Error {
+  public readonly code = 'OTP_WHATSAPP_BLOCKED';
+  public readonly retryAfterSeconds: number;
+
+  constructor(
+    retryAfterSeconds = 300,
+    message = 'تم إيقاف إرسال رموز واتساب مؤقتاً بسبب تكرار الطلبات. يمكنك المحاولة لاحقاً أو استخدام البريد الإلكتروني'
+  ) {
+    super(message);
+    this.name = 'OtpWhatsappBlockedException';
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+export class OtpWhatsappLockedException extends Error {
+  public readonly code = 'OTP_WHATSAPP_LOCKED';
+
+  constructor(
+    message = 'تم قفل التحقق عبر واتساب لهذا الرقم بسبب تكرار المخالفات. يرجى التواصل مع الدعم الفني لفك القفل أو استخدام البريد الإلكتروني'
+  ) {
+    super(message);
+    this.name = 'OtpWhatsappLockedException';
+  }
+}

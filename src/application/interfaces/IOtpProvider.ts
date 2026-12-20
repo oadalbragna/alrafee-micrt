@@ -8,35 +8,33 @@ export const OTP_CHANNELS = {
   EMAIL: 'EMAIL',
   SMS: 'SMS',
   WHATSAPP: 'WHATSAPP',
-  MSG91_WIDGET: 'MSG91_WIDGET',
   SYSTEM: 'SYSTEM',
 } as const;
 
 export const OTP_DELIVERY_MODES = {
   EMAIL: 'EMAIL',
-  SMS: 'SMS',
   WHATSAPP: 'WHATSAPP',
-  MSG91_WIDGET: 'MSG91_WIDGET',
+  USER_CHOICE: 'USER_CHOICE',
 } as const;
 
 export type OtpChannel = typeof OTP_CHANNELS.EMAIL | typeof OTP_CHANNELS.SMS;
+export type OrchestratedOtpChannel =
+  | typeof OTP_CHANNELS.EMAIL
+  | typeof OTP_CHANNELS.WHATSAPP;
 export type OtpDeliveryMode =
   | typeof OTP_DELIVERY_MODES.EMAIL
-  | typeof OTP_DELIVERY_MODES.SMS
   | typeof OTP_DELIVERY_MODES.WHATSAPP
-  | typeof OTP_DELIVERY_MODES.MSG91_WIDGET;
+  | typeof OTP_DELIVERY_MODES.USER_CHOICE;
 export type OtpEventChannel =
   | OtpChannel
   | typeof OTP_CHANNELS.WHATSAPP
-  | typeof OTP_CHANNELS.MSG91_WIDGET
   | typeof OTP_CHANNELS.SYSTEM;
 export type OtpPurpose = 'REGISTER' | 'PHONE_VERIFY' | 'LOGIN_DEVICE' | 'PASSWORD_RESET';
 
 export const VALID_OTP_DELIVERY_MODES: readonly OtpDeliveryMode[] = [
   OTP_DELIVERY_MODES.EMAIL,
-  OTP_DELIVERY_MODES.SMS,
   OTP_DELIVERY_MODES.WHATSAPP,
-  OTP_DELIVERY_MODES.MSG91_WIDGET,
+  OTP_DELIVERY_MODES.USER_CHOICE,
 ] as const;
 
 export function isValidOtpDeliveryMode(value: unknown): value is OtpDeliveryMode {
@@ -55,8 +53,8 @@ export function normalizeOtpDeliveryMode(value: unknown): OtpDeliveryMode | null
   return null;
 }
 
-export function isWidgetDeliveryMode(mode: OtpDeliveryMode): boolean {
-  return mode === OTP_DELIVERY_MODES.WHATSAPP || mode === OTP_DELIVERY_MODES.MSG91_WIDGET;
+export function isWhatsappAllowedByMode(mode: OtpDeliveryMode): boolean {
+  return mode === OTP_DELIVERY_MODES.WHATSAPP || mode === OTP_DELIVERY_MODES.USER_CHOICE;
 }
 
 export interface OtpSendResult {
