@@ -304,6 +304,7 @@ describe('Tenant Archive, Restore, Permanent Delete, Login Security & Self-Delet
           username: `new_user_${Date.now()}`,
           email: lifecycleEmail,
           password: 'Password123!',
+          phone: '0912345671',
         },
       });
 
@@ -321,6 +322,7 @@ describe('Tenant Archive, Restore, Permanent Delete, Login Security & Self-Delet
           username: lifecycleUsername,
           email: `unique_${Date.now()}@local.test`,
           password: 'Password123!',
+          phone: '0912345672',
         },
       });
 

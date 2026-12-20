@@ -59,6 +59,7 @@ describe('Password Reset via Email OTP Integration Tests', () => {
 
   after(async () => {
     try {
+      await prisma.otpEvent.deleteMany({ where: { userId: testUserId } });
       await prisma.passwordResetOtp.deleteMany({
         where: { userId: testUserId },
       });
@@ -125,26 +126,45 @@ describe('Password Reset via Email OTP Integration Tests', () => {
       assert.strictEqual(ghostUser, null);
     });
 
-    it('rate limiting: exceeding 3 requests within 15 minutes is silently rejected with the same generic message', async () => {
-      // 1st request was sent above. Now send 2nd and 3rd requests:
-      await app.inject({
+    it('rate limiting: 60s cooldown and hourly target limit silently return the same generic message', async () => {
+      // 1st request was sent above. An immediate 2nd request within 60s cooldown must NOT create a new OTP:
+      const cooldownRes = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/forgot-password',
         payload: { email: testUserEmail },
       });
+      assert.strictEqual(cooldownRes.statusCode, 200);
+      assert.strictEqual(JSON.parse(cooldownRes.body).data.message, expectedGenericMessage);
 
-      await app.inject({
-        method: 'POST',
-        url: '/api/v1/auth/forgot-password',
-        payload: { email: testUserEmail },
-      });
-
-      const countBefore = await prisma.passwordResetOtp.count({
+      const countDuringCooldown = await prisma.passwordResetOtp.count({
         where: { userId: testUserId },
       });
-      assert.strictEqual(countBefore, 3, 'Should have exactly 3 OTP records so far');
+      assert.strictEqual(countDuringCooldown, 1, 'No 2nd OTP should be created within 60s cooldown');
 
-      // 4th request: exceeds limit of 3 within 15 minutes
+      // Backdate earlier OTPs by >60s each time to reach the 5/hour per-user limit
+      for (let i = 2; i <= 5; i++) {
+        await prisma.passwordResetOtp.updateMany({
+          where: { userId: testUserId },
+          data: { createdAt: new Date(Date.now() - 90 * 1000) },
+        });
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/auth/forgot-password',
+          payload: { email: testUserEmail },
+        });
+        assert.strictEqual(res.statusCode, 200);
+      }
+
+      const countAtLimit = await prisma.passwordResetOtp.count({
+        where: { userId: testUserId },
+      });
+      assert.strictEqual(countAtLimit, 5, 'Should have exactly 5 OTP records at the hourly limit');
+
+      // 6th request after cooldown still exceeds 5/hour per user: silently rejected with generic message
+      await prisma.passwordResetOtp.updateMany({
+        where: { userId: testUserId },
+        data: { createdAt: new Date(Date.now() - 90 * 1000) },
+      });
       const response = await app.inject({
         method: 'POST',
         url: '/api/v1/auth/forgot-password',
@@ -160,14 +180,14 @@ describe('Password Reset via Email OTP Integration Tests', () => {
         'Must still return the generic message without error'
       );
 
-      // Verify database did NOT create a 4th record
+      // Verify database did NOT create a 6th record
       const countAfter = await prisma.passwordResetOtp.count({
         where: { userId: testUserId },
       });
       assert.strictEqual(
         countAfter,
-        3,
-        'No 4th OTP should be created when rate limit is exceeded'
+        5,
+        'No 6th OTP should be created when hourly limit is exceeded'
       );
     });
 

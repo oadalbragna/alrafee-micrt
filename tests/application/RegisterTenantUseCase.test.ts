@@ -39,6 +39,7 @@ describe('RegisterTenantUseCase Welcome Email Tests', () => {
       username: `owner_${timestamp}`,
       email,
       password: 'Password999!',
+      phone: '0912345678',
     });
 
     assert.ok(result.tenant.id);
@@ -71,6 +72,7 @@ describe('RegisterTenantUseCase Welcome Email Tests', () => {
       username: `failing_owner_${timestamp}`,
       email: `fail_owner_${timestamp}@example.com`,
       password: 'Password999!',
+      phone: '0912345679',
     });
 
     assert.ok(result.tenant.id, 'Registration must succeed even if welcome email delivery fails');

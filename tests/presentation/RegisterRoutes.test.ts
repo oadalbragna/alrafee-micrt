@@ -109,6 +109,7 @@ describe('Public Self-Registration Integration Tests', () => {
           username: testUsername, // duplicate username
           email: `different_email_${Date.now()}@example.com`,
           password: 'Password888!',
+          phone: '+249912345679',
         },
       });
 
@@ -132,6 +133,7 @@ describe('Public Self-Registration Integration Tests', () => {
           username: `unique_user_${Date.now()}`,
           email: testEmail, // duplicate email
           password: 'Password999!',
+          phone: '+249912345680',
         },
       });
 
