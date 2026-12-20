@@ -50,3 +50,27 @@ export function decryptPassword(encrypted: EncryptedData): string {
   decrypted += decipher.final('utf8');
   return decrypted;
 }
+
+/**
+ * Encrypts an arbitrary secret string using AES-256-GCM (ENCRYPTION_MASTER_KEY)
+ * into a compact single-column token: `v1:<ivHex>:<tagHex>:<cipherHex>`.
+ */
+export function encryptSecretString(plaintext: string): string {
+  const { encryptedPassword, encryptionIv, encryptionTag } = encryptPassword(plaintext);
+  return `v1:${encryptionIv}:${encryptionTag}:${encryptedPassword}`;
+}
+
+/**
+ * Decrypts a value produced by `encryptSecretString`.
+ */
+export function decryptSecretString(packed: string): string {
+  const parts = packed.split(':');
+  if (parts.length !== 4 || parts[0] !== 'v1' || !parts[1] || !parts[2] || parts[3] === undefined) {
+    throw new Error('Invalid encrypted secret payload format');
+  }
+  return decryptPassword({
+    encryptionIv: parts[1],
+    encryptionTag: parts[2],
+    encryptedPassword: parts[3],
+  });
+}

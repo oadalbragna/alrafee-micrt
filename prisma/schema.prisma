@@ -563,10 +563,16 @@ model PlatformSettings {
   usdtToSdgRate     Decimal?  @db.Decimal(18, 4)
   usdtRateUpdatedAt DateTime?
   usdtRateSource    String?
-  usdtRateMode      String?
-  usdtMarginPercent Decimal?  @db.Decimal(5, 2)
-  otpChannelMode    String?
-  updatedAt         DateTime  @updatedAt
+  usdtRateMode         String?
+  usdtMarginPercent    Decimal?  @db.Decimal(5, 2)
+  otpChannelMode       String?
+  msg91AuthKeyEnc      String?
+  msg91WidgetId        String?
+  msg91TokenAuthEnc    String?
+  msg91ConfigUpdatedAt DateTime?
+  msg91ConfigUpdatedBy String?
+  otpPolicy            Json?
+  updatedAt            DateTime  @updatedAt
 
   @@map("platform_settings")
 }
@@ -773,4 +779,41 @@ model OtpDailyQuota {
 
   @@id([day, channel])
   @@map("otp_daily_quotas")
+}
+
+model OtpRequest {
+  id            String    @id @default(uuid())
+  purpose       String    // LOGIN_DEVICE | PHONE_VERIFY | PASSWORD_RESET | REGISTER
+  channel       String    // EMAIL | WHATSAPP
+  userId        String?
+  phoneE164     String?
+  email         String?
+  providerReqId String?
+  status        String    @default("SENT") // SENT | VERIFIED | EXPIRED | FAILED | CONSUMED
+  attempts      Int       @default(0)
+  lockedUntil   DateTime?
+  expiresAt     DateTime
+  createdAt     DateTime  @default(now())
+
+  @@index([userId, purpose, createdAt])
+  @@index([phoneE164, purpose, createdAt])
+  @@index([status, expiresAt])
+  @@map("otp_requests")
+}
+
+model OtpWhatsappState {
+  id                     String    @id @default(uuid())
+  phoneE164              String    @unique
+  sendsInWindow          Int       @default(0)
+  windowStartedAt        DateTime?
+  blockedUntil           DateTime?
+  strikes                Int       @default(0)
+  strikesWindowStartedAt DateTime?
+  lockedAt               DateTime?
+  lockedReason           String?
+  unlockedBy             String?
+  updatedAt              DateTime  @updatedAt
+
+  @@index([lockedAt])
+  @@map("otp_whatsapp_state")
 }

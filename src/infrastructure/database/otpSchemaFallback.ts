@@ -46,8 +46,31 @@ export function isMissingOtpSchemaError(error: unknown): boolean {
     msg.includes('errorCode') ||
     msg.includes('otp_events') ||
     msg.includes('otp_daily_quotas') ||
-    msg.includes('phone_verification_otps')
+    msg.includes('phone_verification_otps') ||
+    msg.includes('otp_requests') ||
+    msg.includes('otp_whatsapp_state') ||
+    msg.includes('msg91AuthKeyEnc') ||
+    msg.includes('msg91WidgetId') ||
+    msg.includes('msg91TokenAuthEnc') ||
+    msg.includes('otpPolicy')
   );
+}
+
+/**
+ * Probes whether orchestrated OTP tables (`otp_requests` and `otp_whatsapp_state`) exist.
+ * When absent, WhatsApp orchestration MUST fail closed (disabled) while Email remains intact.
+ */
+export async function hasOrchestratedOtpTables(prisma: PrismaClient): Promise<boolean> {
+  try {
+    await (prisma as any).otpRequest.findFirst({ select: { id: true } });
+    await (prisma as any).otpWhatsappState.findFirst({ select: { id: true } });
+    return true;
+  } catch (err) {
+    if (isMissingOtpSchemaError(err)) {
+      return false;
+    }
+    throw err;
+  }
 }
 
 /**
