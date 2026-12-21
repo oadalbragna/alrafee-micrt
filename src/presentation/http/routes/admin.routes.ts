@@ -1667,7 +1667,7 @@ export const adminRoutes: FastifyPluginAsync<AdminRoutesOptions> = async (
         'UPDATE',
         'PlatformSettings',
         'otp-policy',
-        `Updated OTP policy (waSendsPerWindow=${updatedPolicy.waSendsPerWindow}, waWindowMinutes=${updatedPolicy.waWindowMinutes}, waBlockMinutes=${updatedPolicy.waBlockMinutes}, waStrikesToLock=${updatedPolicy.waStrikesToLock}, waDailyCap=${updatedPolicy.waDailyCap}, lockBoth=${updatedPolicy.lockBoth})`,
+        `Updated OTP policy (waSendsPerWindow=${updatedPolicy.waSendsPerWindow}, waWindowMinutes=${updatedPolicy.waWindowMinutes}, waBlockMinutes=${updatedPolicy.waBlockMinutes}, waStrikesToLock=${updatedPolicy.waStrikesToLock}, waDailyCap=${updatedPolicy.waDailyCap}, waMonthlyCap=${updatedPolicy.waMonthlyCap}, whatsappKillSwitch=${updatedPolicy.whatsappKillSwitch}, lockBoth=${updatedPolicy.lockBoth})`,
         'SUCCESS'
       );
 

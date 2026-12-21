@@ -63,6 +63,7 @@ export interface RequestOrchestratedOtpInput {
   ip: string;
   locale?: string | undefined;
   retryRequestId?: string | undefined;
+  retryChannel?: number | undefined;
 }
 
 export interface RequestOrchestratedOtpResult {
@@ -136,8 +137,14 @@ export class OrchestratedOtpService {
     const status = await this.configService.getEffectiveChannelStatus();
     const policy = await this.configService.getOtpPolicy();
 
-    // F-04 + Schema fail-closed check
+    // F-04 + Kill Switch + Schema fail-closed check (Email stays 100% untouched!)
     if (channel === OTP_CHANNELS.WHATSAPP) {
+      if (policy.whatsappKillSwitch) {
+        throw new OtpChannelUnavailableException(
+          'تم إيقاف التحقق عبر واتساب مؤقتاً من الإدارة. يرجى استخدام البريد الإلكتروني',
+          OTP_CHANNELS.EMAIL
+        );
+      }
       if (status.otpChannelMode === OTP_DELIVERY_MODES.EMAIL || !status.whatsappEnabled) {
         throw new OtpChannelUnavailableException(
           'التحقق عبر واتساب غير متاح حالياً. يمكنك استخدام البريد الإلكتروني',
@@ -538,8 +545,13 @@ export class OrchestratedOtpService {
       throw new OtpWhatsappBlockedException(retryAfterSeconds);
     }
 
-    // 3. Check WhatsApp daily cap (waDailyCap, default 200) -> OTP_CHANNEL_UNAVAILABLE + suggest EMAIL
-    const todayWaCount = await this.getDailyQuotaCount(now, OTP_CHANNELS.WHATSAPP);
+    // 3. Check BOTH WhatsApp daily cap (default 30) AND monthly cap (default 300)
+    //    -> OTP_CHANNEL_UNAVAILABLE + suggest EMAIL (NO silent fallback!)
+    const [todayWaCount, monthWaCount] = await Promise.all([
+      this.getDailyQuotaCount(now, OTP_CHANNELS.WHATSAPP),
+      this.getMonthlyQuotaCount(now, OTP_CHANNELS.WHATSAPP),
+    ]);
+
     if (todayWaCount >= policy.waDailyCap) {
       await this.otpService.recordEvent({
         userId,
@@ -552,6 +564,22 @@ export class OrchestratedOtpService {
       });
       throw new OtpChannelUnavailableException(
         'تم بلوغ الحد اليومي لرسائل واتساب. يرجى استخدام البريد الإلكتروني',
+        OTP_CHANNELS.EMAIL
+      );
+    }
+
+    if (monthWaCount >= policy.waMonthlyCap) {
+      await this.otpService.recordEvent({
+        userId,
+        phoneE164,
+        ip: clientIp,
+        purpose: input.purpose,
+        channel: OTP_CHANNELS.WHATSAPP,
+        outcome: 'RATE_LIMITED',
+        errorCode: 'WA_MONTHLY_CAP_REACHED',
+      });
+      throw new OtpChannelUnavailableException(
+        'تم بلوغ الحد الشهري لرسائل واتساب. يرجى استخدام البريد الإلكتروني',
         OTP_CHANNELS.EMAIL
       );
     }
@@ -615,6 +643,7 @@ export class OrchestratedOtpService {
         providerRes = await this.widgetClient.retryOtp({
           credentials,
           reqId: prevReq.providerReqId,
+          retryChannel: input.retryChannel,
         });
       } else {
         providerRes = await this.widgetClient.sendOtp({ credentials, phoneE164 });
@@ -925,6 +954,23 @@ export class OrchestratedOtpService {
     );
   }
 
+  private async getMonthlyQuotaCount(now: Date, channel: string): Promise<number> {
+    const monthPrefix = getTodayUtcDay(now).slice(0, 7); // YYYY-MM
+    return withOtpSchemaFallback(
+      async () => {
+        const rows = await this.prisma.otpDailyQuota.findMany({
+          where: {
+            day: { startsWith: monthPrefix },
+            channel,
+          },
+          select: { count: true },
+        });
+        return rows.reduce((sum, r) => sum + r.count, 0);
+      },
+      async () => 0
+    );
+  }
+
   private async incrementDailyQuota(now: Date, channel: string): Promise<void> {
     const day = getTodayUtcDay(now);
     await withOtpSchemaFallback(
@@ -944,46 +990,223 @@ export class OrchestratedOtpService {
   // --------------------------------------------------------------------------
 
   async getUsageStats(now: Date = new Date()): Promise<{
-    today: { day: string; whatsapp: number; email: number; sms: number; total: number };
-    month: { month: string; whatsapp: number; email: number; sms: number; total: number };
+    today: {
+      day: string;
+      whatsapp: number;
+      email: number;
+      sms: number;
+      total: number;
+      waCap: number;
+      waRemaining: number;
+      waPercent: number;
+    };
+    month: {
+      month: string;
+      whatsapp: number;
+      email: number;
+      sms: number;
+      total: number;
+      waCap: number;
+      waRemaining: number;
+      waPercent: number;
+    };
     waDailyCap: number;
+    waMonthlyCap: number;
     waRemainingToday: number;
+    waRemainingMonth: number;
+    whatsappKillSwitch: boolean;
+    byChannel: {
+      today: { EMAIL: number; WHATSAPP: number; SMS: number };
+      month: { EMAIL: number; WHATSAPP: number; SMS: number };
+    };
+    byPurpose: {
+      today: Record<string, number>;
+      month: Record<string, number>;
+    };
+    alerts: {
+      thresholdPercent: number;
+      dailyWarning80: boolean;
+      monthlyWarning80: boolean;
+      anyWarning80: boolean;
+      dailyReached: boolean;
+      monthlyReached: boolean;
+    };
+    recentSends: Array<{
+      id: string;
+      maskedDestination: string;
+      purpose: string;
+      channel: string;
+      outcome: string;
+      errorCode: string | null;
+      createdAt: string;
+    }>;
   }> {
     const day = getTodayUtcDay(now);
     const monthPrefix = day.slice(0, 7); // YYYY-MM
+    const dayStart = new Date(`${day}T00:00:00.000Z`);
+    const monthStart = new Date(`${monthPrefix}-01T00:00:00.000Z`);
     const policy = await this.configService.getOtpPolicy();
 
-    const rows = await withOtpSchemaFallback(
-      async () =>
-        this.prisma.otpDailyQuota.findMany({
-          where: { day: { startsWith: monthPrefix } },
-        }),
-      async () => [] as Array<{ day: string; channel: string; count: number }>
-    );
+    const [quotaRows, monthSentEvents, recentEventRows] = await Promise.all([
+      withOtpSchemaFallback(
+        async () =>
+          this.prisma.otpDailyQuota.findMany({
+            where: { day: { startsWith: monthPrefix } },
+          }),
+        async () => [] as Array<{ day: string; channel: string; count: number }>
+      ),
+      withOtpSchemaFallback(
+        async () =>
+          this.prisma.otpEvent.findMany({
+            where: {
+              outcome: 'SENT',
+              createdAt: { gte: monthStart },
+            },
+            select: { purpose: true, createdAt: true },
+          }),
+        async () => [] as Array<{ purpose: string; createdAt: Date }>
+      ),
+      withOtpSchemaFallback(
+        async () =>
+          this.prisma.otpEvent.findMany({
+            where: {
+              outcome: { in: ['SENT', 'FAILED'] },
+            },
+            orderBy: { createdAt: 'desc' },
+            take: 20,
+            select: {
+              id: true,
+              phoneE164: true,
+              purpose: true,
+              channel: true,
+              outcome: true,
+              errorCode: true,
+              createdAt: true,
+            },
+          }),
+        async () => [] as Array<any>
+      ),
+    ]);
 
-    const today = { day, whatsapp: 0, email: 0, sms: 0, total: 0 };
-    const month = { month: monthPrefix, whatsapp: 0, email: 0, sms: 0, total: 0 };
+    const todayCounts = { whatsapp: 0, email: 0, sms: 0, total: 0 };
+    const monthCounts = { whatsapp: 0, email: 0, sms: 0, total: 0 };
 
-    for (const r of rows) {
+    for (const r of quotaRows) {
       const ch = r.channel.toUpperCase();
-      month.total += r.count;
-      if (ch === OTP_CHANNELS.WHATSAPP) month.whatsapp += r.count;
-      else if (ch === OTP_CHANNELS.EMAIL) month.email += r.count;
-      else if (ch === OTP_CHANNELS.SMS) month.sms += r.count;
+      monthCounts.total += r.count;
+      if (ch === OTP_CHANNELS.WHATSAPP) monthCounts.whatsapp += r.count;
+      else if (ch === OTP_CHANNELS.EMAIL) monthCounts.email += r.count;
+      else if (ch === OTP_CHANNELS.SMS) monthCounts.sms += r.count;
 
       if (r.day === day) {
-        today.total += r.count;
-        if (ch === OTP_CHANNELS.WHATSAPP) today.whatsapp += r.count;
-        else if (ch === OTP_CHANNELS.EMAIL) today.email += r.count;
-        else if (ch === OTP_CHANNELS.SMS) today.sms += r.count;
+        todayCounts.total += r.count;
+        if (ch === OTP_CHANNELS.WHATSAPP) todayCounts.whatsapp += r.count;
+        else if (ch === OTP_CHANNELS.EMAIL) todayCounts.email += r.count;
+        else if (ch === OTP_CHANNELS.SMS) todayCounts.sms += r.count;
       }
     }
 
+    const byPurposeToday: Record<string, number> = {
+      LOGIN_DEVICE: 0,
+      PHONE_VERIFY: 0,
+      PASSWORD_RESET: 0,
+      REGISTER: 0,
+    };
+    const byPurposeMonth: Record<string, number> = {
+      LOGIN_DEVICE: 0,
+      PHONE_VERIFY: 0,
+      PASSWORD_RESET: 0,
+      REGISTER: 0,
+    };
+
+    for (const ev of monthSentEvents) {
+      const p = ev.purpose || 'UNKNOWN';
+      byPurposeMonth[p] = (byPurposeMonth[p] ?? 0) + 1;
+      if (new Date(ev.createdAt).getTime() >= dayStart.getTime()) {
+        byPurposeToday[p] = (byPurposeToday[p] ?? 0) + 1;
+      }
+    }
+
+    const computePercent = (used: number, cap: number): number => {
+      if (cap <= 0) return used > 0 ? 100 : 100;
+      return Math.min(100, Math.round((used / cap) * 10000) / 100);
+    };
+
+    const dailyPercent = computePercent(todayCounts.whatsapp, policy.waDailyCap);
+    const monthlyPercent = computePercent(monthCounts.whatsapp, policy.waMonthlyCap);
+    const dailyReached = todayCounts.whatsapp >= policy.waDailyCap;
+    const monthlyReached = monthCounts.whatsapp >= policy.waMonthlyCap;
+    const dailyWarning80 = policy.waDailyCap === 0 || dailyPercent >= 80;
+    const monthlyWarning80 = policy.waMonthlyCap === 0 || monthlyPercent >= 80;
+
+    const waRemainingToday = Math.max(0, policy.waDailyCap - todayCounts.whatsapp);
+    const waRemainingMonth = Math.max(0, policy.waMonthlyCap - monthCounts.whatsapp);
+
+    const recentSends = recentEventRows.map((ev: any) => ({
+      id: ev.id,
+      maskedDestination: ev.phoneE164
+        ? (ev.phoneE164.includes('*') ? ev.phoneE164 : (maskPhone(ev.phoneE164) ?? '****'))
+        : ev.channel === OTP_CHANNELS.EMAIL
+          ? '***@***'
+          : '****',
+      purpose: ev.purpose,
+      channel: ev.channel,
+      outcome: ev.outcome,
+      errorCode: ev.errorCode ?? null,
+      createdAt: new Date(ev.createdAt).toISOString(),
+    }));
+
     return {
-      today,
-      month,
+      today: {
+        day,
+        whatsapp: todayCounts.whatsapp,
+        email: todayCounts.email,
+        sms: todayCounts.sms,
+        total: todayCounts.total,
+        waCap: policy.waDailyCap,
+        waRemaining: waRemainingToday,
+        waPercent: dailyPercent,
+      },
+      month: {
+        month: monthPrefix,
+        whatsapp: monthCounts.whatsapp,
+        email: monthCounts.email,
+        sms: monthCounts.sms,
+        total: monthCounts.total,
+        waCap: policy.waMonthlyCap,
+        waRemaining: waRemainingMonth,
+        waPercent: monthlyPercent,
+      },
       waDailyCap: policy.waDailyCap,
-      waRemainingToday: Math.max(0, policy.waDailyCap - today.whatsapp),
+      waMonthlyCap: policy.waMonthlyCap,
+      waRemainingToday,
+      waRemainingMonth,
+      whatsappKillSwitch: policy.whatsappKillSwitch,
+      byChannel: {
+        today: {
+          EMAIL: todayCounts.email,
+          WHATSAPP: todayCounts.whatsapp,
+          SMS: todayCounts.sms,
+        },
+        month: {
+          EMAIL: monthCounts.email,
+          WHATSAPP: monthCounts.whatsapp,
+          SMS: monthCounts.sms,
+        },
+      },
+      byPurpose: {
+        today: byPurposeToday,
+        month: byPurposeMonth,
+      },
+      alerts: {
+        thresholdPercent: 80,
+        dailyWarning80,
+        monthlyWarning80,
+        anyWarning80: dailyWarning80 || monthlyWarning80,
+        dailyReached,
+        monthlyReached,
+      },
+      recentSends,
     };
   }
 

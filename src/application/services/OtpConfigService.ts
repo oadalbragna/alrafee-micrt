@@ -31,6 +31,8 @@ export interface OtpPolicy {
   waStrikesToLock: number;
   waStrikeWindowHours: number;
   waDailyCap: number;
+  waMonthlyCap: number;
+  whatsappKillSwitch: boolean;
   lockBoth: boolean;
 }
 
@@ -40,7 +42,9 @@ export const DEFAULT_OTP_POLICY: OtpPolicy = {
   waBlockMinutes: 5,
   waStrikesToLock: 3,
   waStrikeWindowHours: 24,
-  waDailyCap: 200,
+  waDailyCap: 30,
+  waMonthlyCap: 300,
+  whatsappKillSwitch: false,
   lockBoth: false,
 };
 
@@ -97,6 +101,11 @@ export function normalizeOtpPolicy(raw: unknown): OtpPolicy {
     waStrikesToLock: pickInt('waStrikesToLock', 1, 20),
     waStrikeWindowHours: pickInt('waStrikeWindowHours', 1, 168),
     waDailyCap: pickInt('waDailyCap', 0, 100000),
+    waMonthlyCap: pickInt('waMonthlyCap', 0, 1000000),
+    whatsappKillSwitch:
+      typeof obj.whatsappKillSwitch === 'boolean'
+        ? obj.whatsappKillSwitch
+        : DEFAULT_OTP_POLICY.whatsappKillSwitch,
     lockBoth: typeof obj.lockBoth === 'boolean' ? obj.lockBoth : DEFAULT_OTP_POLICY.lockBoth,
   };
 }
@@ -109,7 +118,7 @@ export function validateOtpPolicyPatch(patch: unknown): Partial<OtpPolicy> {
   const out: Partial<OtpPolicy> = {};
 
   const checkInt = (
-    key: Exclude<keyof OtpPolicy, 'lockBoth'>,
+    key: Exclude<keyof OtpPolicy, 'lockBoth' | 'whatsappKillSwitch'>,
     min: number,
     max: number
   ) => {
@@ -128,6 +137,14 @@ export function validateOtpPolicyPatch(patch: unknown): Partial<OtpPolicy> {
   checkInt('waStrikesToLock', 1, 20);
   checkInt('waStrikeWindowHours', 1, 168);
   checkInt('waDailyCap', 0, 100000);
+  checkInt('waMonthlyCap', 0, 1000000);
+
+  if (obj.whatsappKillSwitch !== undefined) {
+    if (typeof obj.whatsappKillSwitch !== 'boolean') {
+      throw new Error('قيمة whatsappKillSwitch يجب أن تكون منطقية (boolean)');
+    }
+    out.whatsappKillSwitch = obj.whatsappKillSwitch;
+  }
 
   if (obj.lockBoth !== undefined) {
     if (typeof obj.lockBoth !== 'boolean') {
@@ -214,6 +231,7 @@ export class OtpConfigService {
     const settings = await findFirstPlatformSettingsSafe(this.prisma);
     const otpChannelMode =
       normalizeOtpDeliveryMode((settings as any)?.otpChannelMode) ?? OTP_DELIVERY_MODES.EMAIL;
+    const policy = normalizeOtpPolicy((settings as any)?.otpPolicy);
     const schemaReady = await hasOrchestratedOtpTables(this.prisma);
     const { configured: msg91Configured } = await this.resolveCredentials();
 
@@ -221,8 +239,10 @@ export class OtpConfigService {
       otpChannelMode === OTP_DELIVERY_MODES.WHATSAPP ||
       otpChannelMode === OTP_DELIVERY_MODES.USER_CHOICE;
 
-    // Fail-closed: if orchestrated tables or MSG91 credentials are missing, WhatsApp is disabled
-    const whatsappEnabled = Boolean(schemaReady && modeAllowsWhatsapp && msg91Configured);
+    // Fail-closed: if orchestrated tables, MSG91 credentials are missing, OR kill switch is ON -> WhatsApp disabled
+    const whatsappEnabled = Boolean(
+      !policy.whatsappKillSwitch && schemaReady && modeAllowsWhatsapp && msg91Configured
+    );
 
     const availableChannels: Array<'EMAIL' | 'WHATSAPP'> = [];
     if (otpChannelMode === OTP_DELIVERY_MODES.WHATSAPP) {

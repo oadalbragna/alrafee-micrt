@@ -70,6 +70,7 @@ export const orchestratedOtpRequestSchema = z.object({
   phone: z.string().trim().optional(),
   locale: z.string().trim().optional(),
   retryRequestId: z.string().trim().min(1).optional(),
+  retryChannel: z.number().int().optional(),
 });
 
 export type OrchestratedOtpRequestDto = z.infer<typeof orchestratedOtpRequestSchema>;

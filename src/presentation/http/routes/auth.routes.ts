@@ -721,7 +721,8 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
       });
     }
 
-    const { purpose, channel, tempToken, email, phone, locale, retryRequestId } = parseResult.data;
+    const { purpose, channel, tempToken, email, phone, locale, retryRequestId, retryChannel } =
+      parseResult.data;
     const clientIp = request.ip || 'unknown';
 
     try {
@@ -764,6 +765,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
           ip: clientIp,
           locale,
           retryRequestId,
+          retryChannel,
         });
 
         return reply.status(200).send({ success: true, data: result });
@@ -814,6 +816,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
           ip: clientIp,
           locale,
           retryRequestId,
+          retryChannel,
         });
 
         return reply.status(200).send({ success: true, data: result });
@@ -879,6 +882,7 @@ export const authRoutes: FastifyPluginAsync<AuthRoutesOptions> = async (
         ip: clientIp,
         locale,
         retryRequestId,
+        retryChannel,
       });
 
       return reply.status(200).send({ success: true, data: result });
