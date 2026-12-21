@@ -555,12 +555,13 @@ function renderPrivacyHtml(initialLang: SupportedLang, nonce: string): string {
       <h2>1. البيانات التي نجمعها</h2>
       <p>يجمع التطبيق البيانات الضرورية فقط لتشغيل حسابك وإدارة شبكات مايكروتك وكروت الهوتسبوت:</p>
       <ul>
-        <li><strong>بيانات الهوية والحساب:</strong> الاسم الكامل واسم الشبكة/المؤسسة، واسم المستخدم، والبريد الإلكتروني (مطلوب لتسجيل الشبكة، واستعادة كلمة المرور، والتحقق عبر رمز OTP)، ورقم الهاتف (اختياري للتواصل والدعم).</li>
+        <li><strong>بيانات الهوية والحساب ورقم الهاتف:</strong> الاسم الكامل واسم الشبكة/المؤسسة، واسم المستخدم، والبريد الإلكتروني (مطلوب لتسجيل الشبكة واستعادة كلمة المرور والتحقق برمز OTP)، ورقم الهاتف بصيغة <code>E.164</code> (اختياري افتراضياً عند التسجيل أو إلزامي عند تفعيل متغير <code>REQUIRE_PHONE_ON_REGISTER</code>، ويمكن توثيقه من الملف الشخصي) وذلك لأغراض <strong>توثيق الحساب واستعادة كلمة المرور وحماية الأجهزة الجديدة والتواصل مع الدعم</strong>.</li>
         <li><strong>المعرّفات والأدوار:</strong> معرّف المستخدم (<code>userId</code>)، ومعرّف الشبكة/المستأجر (<code>tenantId</code>)، والدور الوظيفي لعزل بيانات كل شبكة وتطبيق الصلاحيات.</li>
-        <li><strong>بصمة الجهاز الأمنية:</strong> معرّف أمان يولّده التطبيق محلياً (<code>deviceFingerprint</code>) ووصف نظام التشغيل (<code>deviceLabel</code>) للتحقق من الأجهزة الجديدة وحماية الحساب عبر رمز تحقق OTP. <strong>لا نجمع</strong> معرّف إعلانات Google (AAID) أو رقم IMEI أو الرقم التسلسلي للعتاد أو عنوان MAC لتتبع المستخدم.</li>
-        <li><strong>الصور والمرفقات الاختيارية:</strong> صورة الملف الشخصي الاختيارية (تُرفع بطلب المستخدم لتخصيص الحساب أو قالب الهوتسبوت المحلي)، وصورة إشعار التحويل البنكي مع بيانات المرجع والمُرسل الاختيارية عند طلب تفعيل الاشتراك يدوياً (لا يعالج التطبيق بطاقات ائتمان).</li>
+        <li><strong>بيانات الجهاز الموثوق وبصمته الأمنية (<code>trusted_devices</code>):</strong> معرّف أمان يولّده التطبيق محلياً (<code>deviceFingerprint</code>) ووصف نظام التشغيل (<code>deviceLabel</code>) وتاريخ آخر استخدام (<code>lastUsedAt</code>) للتحقق من الأجهزة الجديدة وحماية الحساب عبر رمز تحقق OTP. <strong>لا نجمع</strong> معرّف إعلانات Google (AAID) أو رقم IMEI أو الرقم التسلسلي للعتاد أو عنوان MAC لتتبع المستخدم.</li>
+        <li><strong>رموز التحقق (OTP) وسجلات الحماية:</strong> تُخزَّن رموز البريد والهاتف بصيغة <strong>مجزّأة غير قابلة للاسترجاع (HMAC-SHA256 مع salt</strong> وتوافق مؤقت مع bcrypt للرموز القديمة) وتُبطَل فور نجاح التحقق أو تنتهي صلاحيتها تلقائياً خلال <strong>5 دقائق</strong>. كما يُسجِّل الخادم أحداث الأمان في <code>otp_events</code> <strong>بوجهة مقنّعة فقط (آخر 3 أرقام من الهاتف دون حفظ أي رمز أو رقم كامل)</strong> مع عنوان IP والغرض والقناة والنتيجة، ويتابع الطلبات وحالة قيود الواتساب في <code>otp_requests</code> و<code>otp_whatsapp_state</code> وعدادات يومية مجمّعة بلا بيانات شخصية في <code>otp_daily_quotas</code>.</li>
+        <li><strong>الصور وبيانات الاشتراك والدفع اليدوي (<code>subscription_requests</code>):</strong> صورة الملف الشخصي الاختيارية (تُرفع بطلب المستخدم)، وعند طلب تفعيل الاشتراك يدوياً (بالجنيه السوداني SDG أو عبر تحويل يدوي بـ USDT) تُحفظ صورة إشعار التحويل (<code>receiptUrl</code>) واسم المُرسل ورقم المرجع والملاحظات و<strong>لقطة التسعير وسعر الصرف</strong> (<code>priceSnapshot</code>، <code>currencySnapshot</code>، <code>basePriceUsdt</code>، <code>exchangeRateSnapshot</code>، <code>paidCurrency</code>، <code>snapshotExpiresAt</code>). لا يعالج التطبيق بطاقات ائتمان ولا بوابات دفع تلقائية.</li>
         <li><strong>بيانات اعتماد أجهزة الراوتر:</strong> اسم المستخدم وكلمة المرور وعنوان الاتصال بالراوتر. تُحفظ محلياً في تخزين مشفّر على الجهاز، وعند مزامنتها مع الخادم تُحفظ في جدول معزول وتُشفَّر كلمات مرور الراوتر على الخادم بخوارزمية <strong>AES-256-GCM</strong> بمفتاح تشفير خارجي، بينما تُحفظ كلمات مرور حساب المستخدم وأكواد التحقق مُجزّأة (Hashed).</li>
-        <li><strong>سجلات التدقيق الأمني والتشغيلي:</strong> سجلات العمليات الحساسة (مثل تسجيل الدخول والخروج، إنشاء الدفعات، المبيعات، وتعديلات الإعدادات) متضمّنة معرّف المستخدم والراوتر وعنوان IP ووكيل المستخدم والوقت (<code>AuditLog</code>)، إضافة إلى وقت وعنوان آخر تسجيل دخول.</li>
+        <li><strong>سجلات التدقيق الأمني والتشغيلي (<code>AuditLog</code>):</strong> سجلات العمليات الحساسة (مثل تسجيل الدخول والخروج، إنشاء الدفعات، المبيعات، وتعديلات الإعدادات) متضمّنة معرّف المستخدم والراوتر وعنوان IP ووكيل المستخدم والوقت، إضافة إلى وقت وعنوان آخر تسجيل دخول.</li>
       </ul>
     </section>
 
@@ -582,7 +583,8 @@ function renderPrivacyHtml(initialLang: SupportedLang, nonce: string): string {
       <p>تصنيف الخدمات التقنية المستخدمة فعلياً في البنية التحتية للتطبيق:</p>
       <ul>
         <li><strong>الاستضافة وقواعد البيانات السحابية:</strong> يُشغَّل الخادم الخلفي عبر بيئة استضافة سحابية وقاعدة بيانات PostgreSQL لحفظ بيانات الحسابات والشبكات بأمان.</li>
-        <li><strong>خدمة البريد الإلكتروني (SMTP):</strong> تُستخدم حصرياً لإرسال رموز التحقق الأمنية (OTP) ورسائل الترحيب عند التسجيل.</li>
+        <li><strong>خدمة البريد الإلكتروني (SMTP):</strong> تُستخدم لإرسال رموز التحقق الأمنية (OTP) عبر البريد الإلكتروني (القناة الافتراضية) ورسائل الترحيب عند التسجيل.</li>
+        <li><strong>مزوّد التحقق عبر واتساب — MSG91 (طرف ثالث معالِج للخدمة):</strong> يُستخدم <strong>فقط عند تفعيل قناة الواتساب من إدارة المنصة</strong> (<code>WHATSAPP</code> أو <code>USER_CHOICE</code>) وباستدعاء مباشر من الخادم الخلفي فقط إلى <code>control.msg91.com</code> (لا يتضمن التطبيق أي SDK أو مفاتيح لـ MSG91). تقتصر البيانات المُرسلة إلى MSG91 على <strong>رقم الهاتف ورمز/طلب التحقق</strong> لإيصال الرمز والتحقق منه فقط.</li>
         <li><strong>اتصالات الراوتر والروابط اليدوية:</strong> يتصل التطبيق بأجهزة MikroTik الخاصة بمدير الشبكة بناءً على إعداده، ولا يفتح روابط خارجية (مثل واتساب الدعم أو مشاركة ملف PDF/HTML) إلا بنقرة صريحة من المستخدم.</li>
       </ul>
     </section>
@@ -599,9 +601,9 @@ function renderPrivacyHtml(initialLang: SupportedLang, nonce: string): string {
     <section>
       <h2>5. الاحتفاظ بالبيانات</h2>
       <ul>
-        <li>تُحفظ بيانات الحساب والشبكة طوال فترة نشاط الحساب وتقديم الخدمة.</li>
-        <li>تنتهي صلاحية أكواد التحقق المؤقتة (OTP) تلقائياً خلال 10 دقائق.</li>
-        <li>عند طلب حذف الحساب، يُنقل حساب الشبكة إلى الأرشيف ويُعطّل الدخول فوراً، وتُحفظ البيانات خلال مدة الأرشيف المحددة (حالياً <strong>${config.retentionDays} يوم</strong> وفق متغير <code>ARCHIVE_RETENTION_DAYS</code>) قبل أن تصبح مؤهلة للحذف النهائي بإجراء إداري.</li>
+        <li><strong>بيانات الحساب والشبكة والأجهزة الموثوقة وطلبات الاشتراك (<code>trusted_devices</code>، <code>subscription_requests</code>):</strong> تُحفظ طوال فترة نشاط الحساب وتقديم الخدمة، ثم خلال مدة الأرشيف (حالياً <strong>${config.retentionDays} يوم</strong> وفق متغير <code>ARCHIVE_RETENTION_DAYS</code>) بعد طلب الحذف، قبل أن تصبح مؤهلة للحذف النهائي بإجراء إداري.</li>
+        <li><strong>صلاحية رموز التحقق (<code>login_otps</code>، <code>password_reset_otps</code>، <code>phone_verification_otps</code>، <code>otp_requests</code>):</strong> تنتهي صلاحية الرمز تلقائياً خلال <strong>5 دقائق</strong> ويُبطَل/يُستهلك (<code>CONSUMED</code>) فور التحقق منه. <em>إفصاح تقني صريح:</em> لا توجد حالياً مهمة تنظيف مجدولة تلقائياً في الخلفية لحذف السجلات المنتهية من جداول OTP بعد انتهاء صلاحيتها.</li>
+        <li><strong>سجلات أحداث وحماية OTP (<code>otp_events</code>، <code>otp_whatsapp_state</code>، <code>otp_daily_quotas</code>) وسجلات التدقيق (<code>audit_logs</code>):</strong> تُستخدم لحماية المنصة من إساءة الاستخدام وفرض حدود الإرسال والقفل والتدقيق الأمني. <em>إفصاح تقني صريح:</em> لا تتضمن البرمجية حالياً سياسة حذف زمني تلقائي مجدول لهذه السجلات (عدا حذف <code>audit_logs</code> الخاصة بالشبكة عند تنفيذ الحذف النهائي الإداري للشبكة المؤرشفة).</li>
         <li>للاطلاع على تفاصيل الحذف وما يُحتفظ به، راجع صفحة <a href="/delete-account" class="contact-link">طلب وسياسة حذف الحساب</a>.</li>
       </ul>
     </section>
@@ -638,12 +640,13 @@ function renderPrivacyHtml(initialLang: SupportedLang, nonce: string): string {
       <h2>1. Data We Collect</h2>
       <p>We collect only the data strictly required to operate your account and manage MikroTik networks and HotSpot cards:</p>
       <ul>
-        <li><strong>Identity &amp; Account Information:</strong> Full name, network/company name, username, email address (required for network registration, password recovery, and new-device OTP verification), and optional phone number for support communication.</li>
+        <li><strong>Identity, Account &amp; Phone Information:</strong> Full name, network/company name, username, email address (required for network registration, password recovery, and OTP verification), and phone number normalized to <code>E.164</code> format (optional by default on registration, or required when <code>REQUIRE_PHONE_ON_REGISTER</code> is enabled; verifiable from Profile) collected specifically for <strong>account verification, password recovery, new-device protection, and support communication</strong>.</li>
         <li><strong>Identifiers &amp; Roles:</strong> User ID (<code>userId</code>), Tenant/Network ID (<code>tenantId</code>), and role to enforce multi-tenant isolation and access permissions.</li>
-        <li><strong>Device Security Fingerprint:</strong> An app-generated security identifier (<code>deviceFingerprint</code>) and OS device label (<code>deviceLabel</code>) stored in trusted devices to trigger OTP checks on unrecognized logins. We do <strong>not</strong> collect Google Advertising ID (AAID), IMEI, hardware serial numbers, or MAC addresses for ad tracking.</li>
-        <li><strong>Optional Photos &amp; Verification Attachments:</strong> Optional user-selected profile avatar photo (for profile personalization and optional local HotSpot branding), and optional manual bank-transfer receipt images with transfer reference/sender details submitted when requesting subscription activation (no credit cards or automatic payment gateways are processed).</li>
+        <li><strong>Trusted Devices &amp; Security Fingerprint (<code>trusted_devices</code>):</strong> An app-generated security identifier (<code>deviceFingerprint</code>), OS device label (<code>deviceLabel</code>), and last-used timestamp (<code>lastUsedAt</code>) stored to trigger OTP checks on unrecognized logins. We do <strong>not</strong> collect Google Advertising ID (AAID), IMEI, hardware serial numbers, or MAC addresses for ad tracking.</li>
+        <li><strong>Verification Codes (OTP) &amp; Abuse-Protection Logs:</strong> Email/local verification codes are stored as irreversible <strong>HMAC-SHA256 hashes with per-code salt</strong> (with temporary bcrypt compatibility for legacy codes), invalidated upon verification, and expire automatically after <strong>5 minutes</strong>. Security logs in <code>otp_events</code> store only <strong>masked phone destinations (last 3 digits; never raw OTP codes or full phone numbers)</strong> with IP, purpose, channel, and outcome; active/historical OTP requests, WhatsApp strike/lock state, and non-personal daily channel counters are stored in <code>otp_requests</code>, <code>otp_whatsapp_state</code>, and <code>otp_daily_quotas</code>.</li>
+        <li><strong>Optional Photos &amp; Manual Subscription/Payment Data (<code>subscription_requests</code>):</strong> Optional user-selected profile avatar photo, and optional manual payment verification records (for SDG bank transfers or manual USDT transfers) including transfer receipt image (<code>receiptUrl</code>), sender name, reference number, notes, and <strong>pricing/exchange-rate snapshots</strong> (<code>priceSnapshot</code>, <code>currencySnapshot</code>, <code>basePriceUsdt</code>, <code>exchangeRateSnapshot</code>, <code>paidCurrency</code>, <code>snapshotExpiresAt</code>). No credit cards or automatic payment gateways are processed.</li>
         <li><strong>MikroTik Router Credentials:</strong> Router host, port, username, and password. Stored locally on device in encrypted storage, and when synced to the cloud server stored in an isolated table with router passwords encrypted server-side using <strong>AES-256-GCM</strong> and an external master key. Account passwords and OTPs are stored hashed.</li>
-        <li><strong>Security &amp; Audit Logs:</strong> Operational and security audit events (such as login, logout, batch generation, sales, and configuration changes) recording user ID, router ID, IP address, user agent, and timestamps (<code>AuditLog</code>), along with last login timestamp and IP.</li>
+        <li><strong>Security &amp; Audit Logs (<code>AuditLog</code>):</strong> Operational and security audit events (such as login, logout, batch generation, sales, and configuration changes) recording user ID, router ID, IP address, user agent, and timestamps, along with last login timestamp and IP.</li>
       </ul>
     </section>
 
@@ -665,7 +668,8 @@ function renderPrivacyHtml(initialLang: SupportedLang, nonce: string): string {
       <p>Classification of essential technical infrastructure used by the service:</p>
       <ul>
         <li><strong>Cloud Hosting &amp; Database:</strong> Serverless backend hosting and PostgreSQL database used solely to operate the API and persist your account and network records.</li>
-        <li><strong>Transactional Email (SMTP):</strong> Used exclusively to deliver security OTP codes and registration welcome emails.</li>
+        <li><strong>Transactional Email (SMTP):</strong> Used to deliver OTP verification codes over email (the default channel) and registration welcome emails.</li>
+        <li><strong>WhatsApp OTP Service Processor — MSG91:</strong> Used <strong>only when WhatsApp OTP delivery is explicitly enabled by platform administrators</strong> (<code>WHATSAPP</code> or <code>USER_CHOICE</code>) and invoked strictly server-to-server against <code>control.msg91.com</code> (the mobile app embeds zero MSG91 SDKs or keys). Data transmitted to MSG91 is limited strictly to the <strong>recipient phone number and OTP verification code/request</strong>.</li>
         <li><strong>Router Connections &amp; User-Initiated Links:</strong> The app connects to your own MikroTik routers as configured by you, and external actions (support links or sharing exported PDF/HTML files) occur only when explicitly tapped by the user.</li>
       </ul>
     </section>
@@ -682,9 +686,9 @@ function renderPrivacyHtml(initialLang: SupportedLang, nonce: string): string {
     <section>
       <h2>5. Data Retention</h2>
       <ul>
-        <li>Account and network operational data are retained while your account remains active.</li>
-        <li>Verification OTP codes expire automatically after 10 minutes.</li>
-        <li>When account deletion is requested, tenant accounts are archived and login access is disabled immediately for the configured archive retention period (currently <strong>${config.retentionDays} days</strong> via <code>ARCHIVE_RETENTION_DAYS</code>) before becoming eligible for permanent administrative deletion.</li>
+        <li><strong>Account, Network, Trusted Devices &amp; Subscription Requests (<code>trusted_devices</code>, <code>subscription_requests</code>):</strong> Retained while your account remains active and during the configured archive window (currently <strong>${config.retentionDays} days</strong> via <code>ARCHIVE_RETENTION_DAYS</code>) after a deletion request, prior to administrative permanent deletion.</li>
+        <li><strong>OTP Verification Validity (<code>login_otps</code>, <code>password_reset_otps</code>, <code>phone_verification_otps</code>, <code>otp_requests</code>):</strong> Verification codes expire automatically after <strong>5 minutes</strong> and are invalidated/marked <code>CONSUMED</code> upon successful use. <em>Explicit technical disclosure:</em> There is currently no automated scheduled background job that purges expired rows from OTP tables after expiration.</li>
+        <li><strong>OTP Security/Rate-Limit Logs (<code>otp_events</code>, <code>otp_whatsapp_state</code>, <code>otp_daily_quotas</code>) &amp; Audit Logs (<code>audit_logs</code>):</strong> Used for abuse prevention, WhatsApp rate limiting/locks, and security auditing. <em>Explicit technical disclosure:</em> The backend does not currently enforce an automated time-based purge schedule for these tables (aside from deleting tenant-scoped <code>audit_logs</code> during administrative permanent deletion of an archived tenant).</li>
         <li>For full details on deletion and retention scopes, see our <a href="/delete-account?lang=en" class="contact-link">Account Deletion Policy &amp; Instructions</a>.</li>
       </ul>
     </section>
@@ -783,7 +787,8 @@ function renderDeleteAccountHtml(initialLang: SupportedLang, nonce: string): str
       <h3>ب) البيانات التي قد يُحتفظ بها وسبب الاحتفاظ:</h3>
       <ul>
         <li><strong>سجلات التدقيق الأمني على مستوى المنصة:</strong> عند الحذف النهائي، يُنشئ النظام سجل تدقيق إداري على مستوى المنصة يوثّق واقعة الحذف وتاريخها ومُلخص البيانات/المالك المرتبط بها، وذلك لأغراض الأمان ومنع التلاعب وإثبات الامتثال لطلب الحذف.</li>
-        <li><strong>السجلات المالية وأكواد التراخيص:</strong> خلال فترة الأرشيف تبقى سجلات المبيعات وطلبات الاشتراك محفوظة لأغراض المراجعة المالية والالتزامات المحاسبية؛ وبعد الحذف النهائي تبقى سجلات أكواد التراخيص العامة منفصلة عن هوية الشبكة المحذوفة (<code>usedByTenantId = null</code>) لضمان سلامة السجلات المالية العامة للمنصة.</li>
+        <li><strong>البيانات التشغيلية والأمنية التي لا تُحذف تلقائياً حالياً:</strong> سجلات حماية ومكافحة إساءة استخدام OTP على مستوى المنصة (<code>otp_events</code> بوجهة مقنّعة فقط، <code>otp_requests</code>، <code>otp_whatsapp_state</code>، <code>phone_verification_otps</code>، وعدادات <code>otp_daily_quotas</code> المجمّعة بلا بيانات شخصية) لا تتضمن حالياً حذفاً تلقائياً مجدولاً أو مسحاً تلقائياً عند حذف الشبكة وتخضع لإدارة وحذف إداري عند اللزوم.</li>
+        <li><strong>السجلات المالية وأكواد التراخيص:</strong> خلال فترة الأرشيف تبقى سجلات المبيعات وطلبات الاشتراك (بما فيها لقطات التسعير وسعر الصرف وإيصالات التحويل اليدوي بـ SDG أو USDT) محفوظة لأغراض المراجعة المالية والالتزامات المحاسبية؛ وبعد الحذف النهائي تُحذف طلبات الاشتراك المرتبطة بالشبكة بينما تبقى سجلات أكواد التراخيص العامة منفصلة عن هوية الشبكة المحذوفة (<code>usedByTenantId = null</code>) لضمان سلامة السجلات المالية العامة للمنصة.</li>
       </ul>
     </section>
 
@@ -856,7 +861,8 @@ function renderDeleteAccountHtml(initialLang: SupportedLang, nonce: string): str
       <h3>B. Data That May Be Retained and Why:</h3>
       <ul>
         <li><strong>Platform-Level Security Audit Log:</strong> Upon permanent deletion, the platform records a summary administrative audit log entry (recording the deletion timestamp, counts, and owner/tenant reference) for security integrity, anti-fraud accountability, and compliance verification.</li>
-        <li><strong>Financial &amp; Licensing Records:</strong> During the archive period, sales and subscription request records are preserved for accounting and financial verification. After permanent deletion, general platform license code records remain detached from the deleted tenant (<code>usedByTenantId = null</code>) to preserve platform financial ledger integrity.</li>
+        <li><strong>OTP Security &amp; Anti-Abuse Records Without Automated Purge:</strong> Platform-level OTP anti-abuse/telemetry tables (<code>otp_events</code> storing masked destinations only, <code>otp_requests</code>, <code>otp_whatsapp_state</code>, <code>phone_verification_otps</code>, and non-personal aggregate <code>otp_daily_quotas</code>) do not currently have an automated retention purge or automatic tenant-deletion cascade and are handled administratively if removal is requested.</li>
+        <li><strong>Financial &amp; Licensing Records:</strong> During the archive period, sales and manual subscription request records (including SDG/USDT pricing snapshots, exchange-rate snapshots, and manual transfer receipts) are preserved for accounting and financial verification. Upon permanent deletion, tenant subscription requests are deleted while general platform license code records remain detached from the deleted tenant (<code>usedByTenantId = null</code>) to preserve platform financial ledger integrity.</li>
       </ul>
     </section>
 
