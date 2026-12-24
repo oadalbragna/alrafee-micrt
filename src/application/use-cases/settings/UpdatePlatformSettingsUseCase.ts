@@ -16,18 +16,44 @@ import {
   PublicUpdateConfig,
 } from './GetPublicSettingsUseCase.js';
 import { clearMaintenanceCache } from '../../../presentation/http/middlewares/maintenanceMiddleware.js';
+import {
+  findFirstPlatformSettingsSafe,
+  isMissingColumnError,
+  PLATFORM_SETTINGS_BASE_SELECT,
+  PLATFORM_SETTINGS_LEGACY_WITH_JSON_SELECT,
+  PLATFORM_SETTINGS_WITH_OTP_MODE_SELECT,
+  PLATFORM_SETTINGS_WITH_USDT_SELECT,
+  stripOrchestratedOtpSettingsFields,
+  stripOtpChannelModeField,
+  stripUsdtSettingsFields,
+} from '../../../infrastructure/database/usdtSchemaFallback.js';
+import {
+  normalizeOtpDeliveryMode,
+  OTP_DELIVERY_MODES,
+  type OtpDeliveryMode,
+} from '../../interfaces/IOtpProvider.js';
+import { ExchangeRateMode } from '../../interfaces/IExchangeRateService.js';
+import {
+  MAX_REASONABLE_USDT_SDG_RATE,
+  MIN_REASONABLE_USDT_SDG_RATE,
+} from '../../../infrastructure/services/ExchangeRateService.js';
 
 export interface UpdatePlatformSettingsInput {
   adminUserId: string;
   data: {
-    supportEmail?: string;
-    whatsappNumbers?: string[];
-    primaryColorHex?: string | null;
-    accentColorHex?: string | null;
-    appName?: string;
-    defaultTrialDays?: number;
-    update?: Partial<PublicUpdateConfig>;
-    maintenance?: Partial<PublicMaintenanceConfig>;
+    supportEmail?: string | undefined;
+    whatsappNumbers?: string[] | undefined;
+    primaryColorHex?: string | null | undefined;
+    accentColorHex?: string | null | undefined;
+    appName?: string | undefined;
+    defaultTrialDays?: number | undefined;
+    update?: Partial<PublicUpdateConfig> | undefined;
+    maintenance?: Partial<PublicMaintenanceConfig> | undefined;
+    usdtRateMode?: ExchangeRateMode | undefined;
+    usdtToSdgRate?: number | undefined;
+    usdtMarginPercent?: number | undefined;
+    usdtRateSource?: string | undefined;
+    otpChannelMode?: OtpDeliveryMode | string | undefined;
   };
 }
 
@@ -41,6 +67,12 @@ export interface PlatformSettingsOutput {
   defaultTrialDays: number;
   update: PublicUpdateConfig;
   maintenance: PublicMaintenanceConfig;
+  usdtRateMode: ExchangeRateMode;
+  usdtToSdgRate: number | null;
+  usdtMarginPercent: number;
+  usdtRateSource: string | null;
+  usdtRateUpdatedAt: Date | null;
+  otpChannelMode: OtpDeliveryMode;
   updatedAt: Date;
   message: string;
 }
@@ -101,24 +133,45 @@ export class UpdatePlatformSettingsUseCase {
       }
     }
 
-    // 2. Fetch existing settings (or create initial)
-    let currentSettings: any = null;
-    try {
-      currentSettings = await this.prisma.platformSettings.findFirst();
-    } catch (_err) {
-      currentSettings = await (this.prisma.platformSettings as any).findFirst({
-        select: {
-          id: true,
-          supportEmail: true,
-          whatsappNumbers: true,
-          primaryColorHex: true,
-          accentColorHex: true,
-          appName: true,
-          defaultTrialDays: true,
-          updatedAt: true,
-        },
-      });
+    if (data.usdtRateMode !== undefined) {
+      if (data.usdtRateMode !== 'AUTO' && data.usdtRateMode !== 'MANUAL') {
+        throw new Error('وضع سعر الصرف (usdtRateMode) يجب أن يكون AUTO أو MANUAL');
+      }
     }
+
+    if (data.usdtToSdgRate !== undefined) {
+      const rate = Number(data.usdtToSdgRate);
+      if (
+        !Number.isFinite(rate) ||
+        rate < MIN_REASONABLE_USDT_SDG_RATE ||
+        rate > MAX_REASONABLE_USDT_SDG_RATE
+      ) {
+        throw new Error(
+          `سعر الصرف اليدوي غير صالح؛ يجب أن يكون بين ${MIN_REASONABLE_USDT_SDG_RATE} و ${MAX_REASONABLE_USDT_SDG_RATE}`
+        );
+      }
+    }
+
+    if (data.usdtMarginPercent !== undefined) {
+      const margin = Number(data.usdtMarginPercent);
+      if (!Number.isFinite(margin) || margin < 0 || margin > 100) {
+        throw new Error('نسبة هامش التحويل (usdtMarginPercent) يجب أن تكون بين 0 و 100');
+      }
+    }
+
+    let normalizedOtpMode: OtpDeliveryMode | undefined;
+    if (data.otpChannelMode !== undefined) {
+      const parsed = normalizeOtpDeliveryMode(data.otpChannelMode);
+      if (!parsed) {
+        throw new Error(
+          'قناة إرسال رمز التحقق (otpChannelMode) يجب أن تكون EMAIL أو WHATSAPP أو USER_CHOICE'
+        );
+      }
+      normalizedOtpMode = parsed;
+    }
+
+    // 2. Fetch existing settings (or create initial)
+    let currentSettings: any = await findFirstPlatformSettingsSafe(this.prisma);
 
     if (!currentSettings) {
       try {
@@ -179,34 +232,96 @@ export class UpdatePlatformSettingsUseCase {
       };
     }
 
+    const hasUsdtFieldsRequested =
+      data.usdtRateMode !== undefined ||
+      data.usdtToSdgRate !== undefined ||
+      data.usdtMarginPercent !== undefined;
+
+    if (data.usdtRateMode !== undefined) {
+      updateData['usdtRateMode'] = data.usdtRateMode;
+      // Switching back to AUTO without supplying an explicit rate triggers a fresh lazy fetch on next read
+      if (data.usdtRateMode === 'AUTO' && data.usdtToSdgRate === undefined) {
+        updateData['usdtRateUpdatedAt'] = null;
+      }
+    }
+
+    if (data.usdtMarginPercent !== undefined) {
+      updateData['usdtMarginPercent'] = Number(data.usdtMarginPercent);
+      // Re-fetch lazily on next request when in AUTO mode so new margin takes effect immediately
+      const targetMode = data.usdtRateMode ?? (currentSettings as any).usdtRateMode ?? 'AUTO';
+      if (targetMode !== 'MANUAL' && data.usdtToSdgRate === undefined) {
+        updateData['usdtRateUpdatedAt'] = null;
+      }
+    }
+
+    if (data.usdtToSdgRate !== undefined) {
+      updateData['usdtToSdgRate'] = Number(data.usdtToSdgRate);
+      updateData['usdtRateUpdatedAt'] = new Date();
+      updateData['usdtRateSource'] =
+        data.usdtRateSource?.trim() ||
+        (data.usdtRateMode === 'AUTO' ? 'MANUAL_APPROVED' : 'MANUAL');
+      if (data.usdtRateMode === undefined) {
+        updateData['usdtRateMode'] = 'MANUAL';
+      }
+    }
+
+    if (normalizedOtpMode !== undefined) {
+      updateData['otpChannelMode'] = normalizedOtpMode;
+    }
+
     let updated: any;
     try {
       updated = await this.prisma.platformSettings.update({
         where: { id: currentSettings.id },
         data: updateData,
       });
-    } catch (_err) {
-      // Fallback if update/maintenance columns do not exist in DB yet
-      const safeData = { ...updateData };
-      delete safeData.update;
-      delete safeData.maintenance;
-      updated = await (this.prisma.platformSettings as any).update({
-        where: { id: currentSettings.id },
-        data: safeData,
-        select: {
-          id: true,
-          supportEmail: true,
-          whatsappNumbers: true,
-          primaryColorHex: true,
-          accentColorHex: true,
-          appName: true,
-          defaultTrialDays: true,
-          updatedAt: true,
-        },
-      });
-      // Attach in-memory values
-      if (updateData.update) updated.update = updateData.update;
-      if (updateData.maintenance) updated.maintenance = updateData.maintenance;
+    } catch (err) {
+      if (!isMissingColumnError(err)) throw err;
+      // Try with otpChannelMode but without newer orchestrated OTP columns
+      try {
+        updated = await (this.prisma.platformSettings as any).update({
+          where: { id: currentSettings.id },
+          data: stripOrchestratedOtpSettingsFields(updateData),
+          select: PLATFORM_SETTINGS_WITH_OTP_MODE_SELECT,
+        });
+      } catch (errOtpMode) {
+        if (!isMissingColumnError(errOtpMode)) throw errOtpMode;
+        if (normalizedOtpMode !== undefined) {
+          throw new Error('عمود قناة إرسال رمز التحقق (otpChannelMode) غير مضاف في قاعدة البيانات بعد');
+        }
+        // Try stripping otpChannelMode too (when USDT columns exist but otpChannelMode does not)
+        try {
+          updated = await (this.prisma.platformSettings as any).update({
+            where: { id: currentSettings.id },
+            data: stripOtpChannelModeField(updateData),
+            select: PLATFORM_SETTINGS_WITH_USDT_SELECT,
+          });
+        } catch (errUsdt) {
+          if (!isMissingColumnError(errUsdt)) throw errUsdt;
+          if (hasUsdtFieldsRequested) {
+            throw new Error('أعمدة تسعير USDT غير مضافة في قاعدة البيانات بعد');
+          }
+          const safeData = stripUsdtSettingsFields(updateData);
+          try {
+            updated = await (this.prisma.platformSettings as any).update({
+              where: { id: currentSettings.id },
+              data: safeData,
+              select: PLATFORM_SETTINGS_LEGACY_WITH_JSON_SELECT,
+            });
+          } catch (err2) {
+            if (!isMissingColumnError(err2)) throw err2;
+            delete safeData.update;
+            delete safeData.maintenance;
+            updated = await (this.prisma.platformSettings as any).update({
+              where: { id: currentSettings.id },
+              data: safeData,
+              select: PLATFORM_SETTINGS_BASE_SELECT,
+            });
+            if (updateData.update) updated.update = updateData.update;
+            if (updateData.maintenance) updated.maintenance = updateData.maintenance;
+          }
+        }
+      }
     }
 
     // Invalidate maintenance cache immediately
@@ -296,6 +411,18 @@ export class UpdatePlatformSettingsUseCase {
       defaultTrialDays: (updated as any).defaultTrialDays ?? 7,
       update: outputUpdate,
       maintenance: outputMaintenance,
+      usdtRateMode: (updated as any).usdtRateMode === 'MANUAL' ? 'MANUAL' : 'AUTO',
+      usdtToSdgRate:
+        (updated as any).usdtToSdgRate != null ? Number((updated as any).usdtToSdgRate) : null,
+      usdtMarginPercent:
+        (updated as any).usdtMarginPercent != null
+          ? Number((updated as any).usdtMarginPercent)
+          : 0,
+      usdtRateSource: (updated as any).usdtRateSource ?? null,
+      usdtRateUpdatedAt: (updated as any).usdtRateUpdatedAt ?? null,
+      otpChannelMode:
+        normalizeOtpDeliveryMode((updated as any).otpChannelMode) ??
+        OTP_DELIVERY_MODES.EMAIL,
       updatedAt: updated.updatedAt,
       message: 'تم تحديث إعدادات المنصة بنجاح',
     };

@@ -4,8 +4,6 @@
 // Application Use Case: User Authentication & JWT Issuance (Rule 14, Rule 19)
 // ============================================================================
 
-import crypto from 'node:crypto';
-import bcrypt from 'bcryptjs';
 import { IUserRepository } from '../../interfaces/IUserRepository.js';
 import { IAuditLogger } from '../../interfaces/IAuditLogger.js';
 import { verifyPassword } from '../../../infrastructure/security/password.js';
@@ -18,6 +16,20 @@ import { InactiveUserException } from '../../../domain/exceptions/InactiveUserEx
 import { PendingApprovalException } from '../../../domain/exceptions/PendingApprovalException.js';
 import { MaintenanceException } from '../../../domain/exceptions/MaintenanceException.js';
 import { getMaintenanceConfig } from '../../../presentation/http/middlewares/maintenanceMiddleware.js';
+import { OtpService } from '../../services/OtpService.js';
+import { EmailOtpProvider } from '../../../infrastructure/otp/EmailOtpProvider.js';
+import { maskPhone } from '../../../domain/utils/phoneNormalizer.js';
+import {
+  OTP_CHANNELS,
+  OTP_DELIVERY_MODES,
+  type OtpChannel,
+  type OtpDeliveryMode,
+} from '../../interfaces/IOtpProvider.js';
+import { OtpConfigService } from '../../services/OtpConfigService.js';
+import {
+  maskEmailAddress,
+  OrchestratedOtpService,
+} from '../../services/OrchestratedOtpService.js';
 
 export interface LoginInput {
   identifier?: string | undefined;
@@ -41,7 +53,14 @@ export interface LoginOutput {
   } | undefined;
   requiresDeviceVerification?: boolean | undefined;
   tempToken?: string | undefined;
+  requestId?: string | undefined;
+  channel?: OtpChannel | 'WHATSAPP' | undefined;
+  otpChannelMode?: OtpDeliveryMode | undefined;
+  availableChannels?: Array<'EMAIL' | 'WHATSAPP'> | undefined;
   emailMasked?: string | undefined;
+  phoneMasked?: string | null | undefined;
+  retryAfterSeconds?: number | undefined;
+  expiresIn?: number | undefined;
   message?: string | undefined;
 }
 
@@ -49,12 +68,31 @@ export interface LoginOutput {
 const DUMMY_PASSWORD_HASH = '$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
 
 export class LoginUseCase {
+  private readonly otpService: OtpService;
+  private readonly otpConfigService: OtpConfigService;
+  private readonly orchestratedOtpService: OrchestratedOtpService;
+
   constructor(
     private readonly userRepository: IUserRepository,
     private readonly auditLogger?: IAuditLogger,
     private readonly prisma: PrismaClient = defaultPrisma,
-    private readonly emailService: IEmailService = defaultEmailService
-  ) {}
+    private readonly emailService: IEmailService = defaultEmailService,
+    otpService?: OtpService,
+    orchestratedOtpService?: OrchestratedOtpService
+  ) {
+    this.otpService =
+      otpService ??
+      new OtpService(this.prisma, {
+        emailProvider: new EmailOtpProvider(this.emailService),
+      });
+    this.otpConfigService = new OtpConfigService(this.prisma);
+    this.orchestratedOtpService =
+      orchestratedOtpService ??
+      new OrchestratedOtpService(this.prisma, {
+        otpService: this.otpService,
+        configService: this.otpConfigService,
+      });
+  }
 
   async execute(input: LoginInput): Promise<LoginOutput> {
     const rawIdentifier = input.identifier || input.username;
@@ -149,7 +187,7 @@ export class LoginUseCase {
     }
 
     // ------------------------------------------------------------------------
-    // Device Fingerprint & Trust Verification (Security Rule 14)
+    // Device Fingerprint & Trust Verification (Security Rule 14 - Fail Closed)
     // ------------------------------------------------------------------------
     if (input.deviceFingerprint && input.deviceFingerprint.trim().length > 0) {
       const cleanFingerprint = input.deviceFingerprint.trim();
@@ -172,95 +210,96 @@ export class LoginUseCase {
           },
         });
       } else {
-        // Untrusted / new device: verify whether email delivery is available
-        const isEmailConfigured = typeof this.emailService.isConfigured === 'function'
-          ? this.emailService.isConfigured()
-          : (process.env.NODE_ENV === 'test' || Boolean(process.env.SMTP_USER?.trim() && process.env.SMTP_APP_PASSWORD?.trim()));
+        const channelStatus = await this.otpConfigService.getEffectiveChannelStatus();
+        const hasVerifiedPhone = Boolean(user.phoneE164 && user.phoneVerifiedAt);
+        const maskedEmail = maskEmailAddress(user.email);
+        const maskedPhone = hasVerifiedPhone ? maskPhone(user.phoneE164) : null;
 
-        let emailSent = false;
-        const otpCode = crypto.randomInt(100000, 1000000).toString();
-
-        if (user.email && isEmailConfigured) {
-          const otpHash = await bcrypt.hash(otpCode, 10);
-          const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-
-          await this.prisma.loginOtp.create({
-            data: {
-              userId: user.id,
-              otpHash,
-              expiresAt,
-              used: false,
-            },
+        // USER_CHOICE with verified phone + WhatsApp enabled: let user select channel via /auth/otp/request
+        if (
+          channelStatus.otpChannelMode === OTP_DELIVERY_MODES.USER_CHOICE &&
+          channelStatus.whatsappEnabled &&
+          hasVerifiedPhone
+        ) {
+          const tempToken = signTempToken({
+            userId: user.id,
+            tenantId: user.tenantId,
           });
-
-          try {
-            emailSent = await this.emailService.sendDeviceVerificationOtpEmail(
-              user.email,
-              otpCode,
-              input.deviceLabel
-            );
-          } catch (emailErr) {
-            console.error('[LoginUseCase] Failed to send device verification email:', emailErr);
-            emailSent = false;
-          }
+          return {
+            requiresDeviceVerification: true,
+            tempToken,
+            otpChannelMode: OTP_DELIVERY_MODES.USER_CHOICE,
+            availableChannels: ['EMAIL', 'WHATSAPP'],
+            emailMasked: maskedEmail,
+            phoneMasked: maskedPhone,
+            message: 'اختر وسيلة استلام رمز التحقق (واتساب أو البريد الإلكتروني) لتأكيد هذا الجهاز الجديد',
+          };
         }
 
-        if (emailSent) {
+        // WHATSAPP mode with verified phone + WhatsApp enabled: server orchestrates MSG91 send (NO silent fallback)
+        if (
+          channelStatus.otpChannelMode === OTP_DELIVERY_MODES.WHATSAPP &&
+          channelStatus.whatsappEnabled &&
+          hasVerifiedPhone
+        ) {
+          const waResult = await this.orchestratedOtpService.requestOtp({
+            purpose: 'LOGIN_DEVICE',
+            channel: OTP_CHANNELS.WHATSAPP,
+            userId: user.id,
+            email: user.email ?? null,
+            phoneE164: user.phoneE164 ?? null,
+            phoneVerifiedAt: user.phoneVerifiedAt ?? null,
+            ip: input.ip || 'unknown',
+          });
+
           const tempToken = signTempToken({
             userId: user.id,
             tenantId: user.tenantId,
           });
 
-          const maskEmail = (email?: string | null): string => {
-            if (!email || !email.includes('@')) return 'بريدك الإلكتروني المسجل';
-            const parts = email.split('@');
-            const local = parts[0] || '';
-            const domain = parts[1] || '';
-            const maskedLocal = local.length <= 2 ? `${local}***` : `${local[0]}***${local[local.length - 1]}`;
-            return `${maskedLocal}@${domain}`;
-          };
-
           return {
             requiresDeviceVerification: true,
             tempToken,
-            emailMasked: maskEmail(user.email),
-            message: 'تم إرسال كود تحقق لبريدك لأن هذا جهاز جديد',
+            requestId: waResult.requestId,
+            channel: OTP_CHANNELS.WHATSAPP,
+            otpChannelMode: OTP_DELIVERY_MODES.WHATSAPP,
+            availableChannels: ['WHATSAPP'],
+            emailMasked: maskedEmail,
+            phoneMasked: maskedPhone,
+            retryAfterSeconds: waResult.retryAfterSeconds,
+            expiresIn: waResult.expiresIn,
+            message: 'تم إرسال كود تحقق عبر واتساب لأن هذا جهاز جديد',
           };
         }
 
-        // Fallback: When email is not configured, delivery fails, or user has no email,
-        // do not block or trap the authenticated user in an impossible OTP challenge.
-        // Auto-trust the device upon verified password, record security audit log, and proceed to issue token.
-        await this.prisma.trustedDevice.upsert({
-          where: {
-            userId_deviceFingerprint: {
-              userId: user.id,
-              deviceFingerprint: cleanFingerprint,
-            },
-          },
-          create: {
-            userId: user.id,
-            deviceFingerprint: cleanFingerprint,
-            deviceLabel: input.deviceLabel ?? null,
-            lastUsedAt: new Date(),
-          },
-          update: {
-            lastUsedAt: new Date(),
-            ...(input.deviceLabel ? { deviceLabel: input.deviceLabel } : {}),
-          },
+        // Default / EMAIL / legacy SMS path via hardened OtpService (STRICT FAIL-CLOSED)
+        const otpResult = await this.otpService.issueAndSendOtp({
+          userId: user.id,
+          purpose: 'LOGIN_DEVICE',
+          email: user.email ?? null,
+          phoneE164: user.phoneE164 ?? null,
+          phoneVerifiedAt: user.phoneVerifiedAt ?? null,
+          ip: input.ip || 'unknown',
         });
 
-        if (this.auditLogger) {
-          await this.auditLogger.log(
-            user.tenantId,
-            user.id,
-            'LOGIN',
-            'User',
-            user.id,
-            `Device "${cleanFingerprint}" trusted upon login (email OTP delivery unavailable)`,
-            'SUCCESS'
-          );
-        }
+        const tempToken = signTempToken({
+          userId: user.id,
+          tenantId: user.tenantId,
+        });
+
+        return {
+          requiresDeviceVerification: true,
+          tempToken,
+          channel: otpResult.channel,
+          otpChannelMode: channelStatus.otpChannelMode,
+          availableChannels: ['EMAIL'],
+          emailMasked: maskedEmail,
+          ...(otpResult.channel === OTP_CHANNELS.SMS ? { phoneMasked: maskPhone(user.phoneE164) } : {}),
+          message:
+            otpResult.channel === OTP_CHANNELS.SMS
+              ? 'تم إرسال كود تحقق عبر رسالة نصية (SMS) لأن هذا جهاز جديد'
+              : 'تم إرسال كود تحقق لبريدك لأن هذا جهاز جديد',
+        };
       }
     }
 

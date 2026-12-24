@@ -6,6 +6,15 @@
 
 import { PrismaClient } from '@prisma/client/wasm.js';
 import { prisma as defaultPrisma } from '../../../infrastructure/database/prisma.js';
+import { findFirstPlatformSettingsSafe } from '../../../infrastructure/database/usdtSchemaFallback.js';
+import { isPhoneRequiredOnRegister } from '../auth/RegisterTenantUseCase.js';
+import { isSmsOtpEnabled } from '../../services/OtpService.js';
+import {
+  normalizeOtpDeliveryMode,
+  OTP_DELIVERY_MODES,
+  type OtpDeliveryMode,
+} from '../../interfaces/IOtpProvider.js';
+import { OtpConfigService } from '../../services/OtpConfigService.js';
 
 export interface PublicUpdateConfig {
   latestVersionCode: number;
@@ -32,6 +41,23 @@ export interface PublicSettingsOutput {
   updatedAt: Date;
   update: PublicUpdateConfig;
   maintenance: PublicMaintenanceConfig;
+  phoneRequiredOnRegister: boolean;
+  smsOtpEnabled: boolean;
+  otpChannelMode: OtpDeliveryMode;
+  availableChannels: Array<'EMAIL' | 'WHATSAPP'>;
+  whatsappEnabled: boolean;
+}
+
+/**
+ * Resolves the effective OTP delivery mode from PlatformSettings.otpChannelMode,
+ * defaulting to EMAIL when absent.
+ */
+export async function resolveEffectiveOtpDeliveryMode(
+  prisma: PrismaClient = defaultPrisma
+): Promise<OtpDeliveryMode> {
+  const settings = await findFirstPlatformSettingsSafe(prisma);
+  const dbMode = normalizeOtpDeliveryMode((settings as any)?.otpChannelMode);
+  return dbMode ?? OTP_DELIVERY_MODES.EMAIL;
 }
 
 export const DEFAULT_UPDATE_CONFIG: PublicUpdateConfig = {
@@ -63,22 +89,7 @@ export class GetPublicSettingsUseCase {
 
   async execute(): Promise<PublicSettingsOutput> {
     let settings: any = null;
-    try {
-      settings = await this.prisma.platformSettings.findFirst();
-    } catch (_err) {
-      // Fallback if column does not exist yet in database
-      settings = await (this.prisma.platformSettings as any).findFirst({
-        select: {
-          id: true,
-          supportEmail: true,
-          whatsappNumbers: true,
-          primaryColorHex: true,
-          accentColorHex: true,
-          appName: true,
-          updatedAt: true,
-        },
-      });
-    }
+    settings = await findFirstPlatformSettingsSafe(this.prisma);
 
     if (!settings) {
       try {
@@ -140,6 +151,10 @@ export class GetPublicSettingsUseCase {
         : DEFAULT_MAINTENANCE_CONFIG.expectedEndAt,
     };
 
+    const configService = new OtpConfigService(this.prisma);
+    const channelStatus = await configService.getEffectiveChannelStatus();
+
+    // NEVER expose widgetId, tokenAuth, authKey, or any secret on /settings/public
     return {
       id: settings.id,
       supportEmail: settings.supportEmail,
@@ -150,6 +165,11 @@ export class GetPublicSettingsUseCase {
       updatedAt: settings.updatedAt,
       update,
       maintenance,
+      phoneRequiredOnRegister: isPhoneRequiredOnRegister(),
+      smsOtpEnabled: isSmsOtpEnabled(),
+      otpChannelMode: channelStatus.otpChannelMode,
+      availableChannels: channelStatus.availableChannels,
+      whatsappEnabled: channelStatus.whatsappEnabled,
     };
   }
 }

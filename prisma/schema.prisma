@@ -172,6 +172,8 @@ model User {
   passwordHash    String       // Argon2id / bcrypt
   fullName        String       // اسم الموظف
   phone           String?
+  phoneE164       String?
+  phoneVerifiedAt DateTime?
   avatarUrl       String?      // رابط أو مسار صورة الملف الشخصي
   role            UserRole     @default(OPERATOR)
   status          UserStatus   @default(ACTIVE)
@@ -189,11 +191,13 @@ model User {
   notificationReads NotificationRead[]
   trustedDevices    TrustedDevice[]
   loginOtps         LoginOtp[]
+  phoneVerificationOtps PhoneVerificationOtp[]
   subscriptionRequests SubscriptionRequest[]
 
   @@unique([tenantId, username])
   @@unique([tenantId, email])
   @@index([tenantId, role])
+  @@index([phoneE164])
   @@map("users")
 }
 
@@ -524,15 +528,19 @@ model LicenseCode {
 // ----------------------------------------------------------------------------
 
 model PasswordResetOtp {
-  id        String   @id @default(uuid())
-  userId    String
-  otpHash   String   // Hash only (bcrypt or sha256)
-  expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  id          String    @id @default(uuid())
+  userId      String
+  otpHash     String    // Hash only (HMAC-SHA256+salt or legacy bcrypt)
+  salt        String?
+  channel     String?
+  attempts    Int?      @default(0)
+  lockedUntil DateTime?
+  expiresAt   DateTime
+  used        Boolean   @default(false)
+  createdAt   DateTime  @default(now())
 
   // العلاقات
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, used, expiresAt])
   @@map("password_reset_otps")
@@ -543,16 +551,28 @@ model PasswordResetOtp {
 // ----------------------------------------------------------------------------
 
 model PlatformSettings {
-  id              String   @id @default(uuid())
-  supportEmail    String
-  whatsappNumbers String[]
-  primaryColorHex String?
-  accentColorHex  String?
-  appName         String   @default("Jalsah")
-  defaultTrialDays Int     @default(7)
-  maintenance     Json?
-  update          Json?
-  updatedAt       DateTime @updatedAt
+  id                String    @id @default(uuid())
+  supportEmail      String
+  whatsappNumbers   String[]
+  primaryColorHex   String?
+  accentColorHex    String?
+  appName           String    @default("Jalsah")
+  defaultTrialDays  Int       @default(7)
+  maintenance       Json?
+  update            Json?
+  usdtToSdgRate     Decimal?  @db.Decimal(18, 4)
+  usdtRateUpdatedAt DateTime?
+  usdtRateSource    String?
+  usdtRateMode         String?
+  usdtMarginPercent    Decimal?  @db.Decimal(5, 2)
+  otpChannelMode       String?
+  msg91AuthKeyEnc      String?
+  msg91WidgetId        String?
+  msg91TokenAuthEnc    String?
+  msg91ConfigUpdatedAt DateTime?
+  msg91ConfigUpdatedBy String?
+  otpPolicy            Json?
+  updatedAt            DateTime  @updatedAt
 
   @@map("platform_settings")
 }
@@ -614,15 +634,19 @@ model TrustedDevice {
 }
 
 model LoginOtp {
-  id        String   @id @default(uuid())
-  userId    String
-  otpHash   String   // Hash only (bcrypt)
-  expiresAt DateTime
-  used      Boolean  @default(false)
-  createdAt DateTime @default(now())
+  id          String    @id @default(uuid())
+  userId      String
+  otpHash     String    // Hash only (HMAC-SHA256+salt or legacy bcrypt)
+  salt        String?
+  channel     String?
+  attempts    Int?      @default(0)
+  lockedUntil DateTime?
+  expiresAt   DateTime
+  used        Boolean   @default(false)
+  createdAt   DateTime  @default(now())
 
   // العلاقات
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, used, expiresAt])
   @@map("login_otps")
@@ -637,6 +661,7 @@ model SubscriptionPlan {
   name            String                // مثل: "باقة شهر واحد", "باقة 3 أشهر"
   durationDays    Int                   // 30, 90, 180, 365
   price           Decimal               @db.Decimal(10, 2)
+  priceUsdt       Decimal?              @db.Decimal(10, 2)
   currency        String                @default("SDG")
   description     String?
   maxRoutersLimit Int                   @default(5)
@@ -655,7 +680,7 @@ model ManualPaymentMethod {
   providerName    String                // اسم البنك أو مزود الدفع (مثل: بنكك - بنك الخرطوم، فوري، أوكاش)
   accountName     String                // اسم صاحب الحساب
   accountNumber   String                // رقم الحساب أو الآيبان
-  beneficiaryName String?               // اسم المستفيد
+  beneficiaryName String?               // اسم المستفيد أو شبكة المحفظة (مثل: TRC20)
   instructions    String?               // تعليمات التحويل
   currency        String                @default("SDG")
   isActive        Boolean               @default(true)
@@ -665,6 +690,7 @@ model ManualPaymentMethod {
 
   requests        SubscriptionRequest[]
 
+  @@index([isActive, currency, displayOrder])
   @@map("manual_payment_methods")
 }
 
@@ -684,6 +710,10 @@ model SubscriptionRequest {
   reviewedAt           DateTime?
   priceSnapshot        Decimal                   @db.Decimal(10, 2)
   currencySnapshot     String
+  basePriceUsdt        Decimal?                  @db.Decimal(10, 2)
+  exchangeRateSnapshot Decimal?                  @db.Decimal(18, 4)
+  paidCurrency         String?
+  snapshotExpiresAt    DateTime?
   durationDaysSnapshot Int
   createdAt            DateTime                  @default(now())
   updatedAt            DateTime                  @updatedAt
@@ -698,4 +728,92 @@ model SubscriptionRequest {
   @@index([status])
   @@index([referenceNumber])
   @@map("subscription_requests")
+}
+
+// ----------------------------------------------------------------------------
+// 14. OTP HARDENING, PHONE VERIFICATION & DAILY QUOTAS
+// ----------------------------------------------------------------------------
+
+model PhoneVerificationOtp {
+  id          String    @id @default(uuid())
+  userId      String
+  phoneE164   String
+  otpHash     String
+  salt        String?
+  channel     String?
+  attempts    Int?      @default(0)
+  lockedUntil DateTime?
+  expiresAt   DateTime
+  used        Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, used, expiresAt])
+  @@map("phone_verification_otps")
+}
+
+model OtpEvent {
+  id        String   @id @default(uuid())
+  userId    String?
+  phoneE164 String?
+  ip        String
+  purpose   String   // REGISTER | PHONE_VERIFY | LOGIN_DEVICE | PASSWORD_RESET
+  channel   String   // EMAIL | SMS | SYSTEM
+  outcome   String   // SENT | FAILED | VERIFIED | BAD_CODE | LOCKED | RATE_LIMITED
+  errorCode String?  // Sanitized raw provider error code (no PII / no secrets)
+  createdAt DateTime @default(now())
+
+  @@index([ip, createdAt])
+  @@index([userId, createdAt])
+  @@index([phoneE164, createdAt])
+  @@index([purpose, outcome, createdAt])
+  @@map("otp_events")
+}
+
+model OtpDailyQuota {
+  day       String
+  channel   String
+  count     Int      @default(0)
+  updatedAt DateTime @updatedAt
+
+  @@id([day, channel])
+  @@map("otp_daily_quotas")
+}
+
+model OtpRequest {
+  id            String    @id @default(uuid())
+  purpose       String    // LOGIN_DEVICE | PHONE_VERIFY | PASSWORD_RESET | REGISTER
+  channel       String    // EMAIL | WHATSAPP
+  userId        String?
+  phoneE164     String?
+  email         String?
+  providerReqId String?
+  status        String    @default("SENT") // SENT | VERIFIED | EXPIRED | FAILED | CONSUMED
+  attempts      Int       @default(0)
+  lockedUntil   DateTime?
+  expiresAt     DateTime
+  createdAt     DateTime  @default(now())
+
+  @@index([userId, purpose, createdAt])
+  @@index([phoneE164, purpose, createdAt])
+  @@index([status, expiresAt])
+  @@map("otp_requests")
+}
+
+model OtpWhatsappState {
+  id                     String    @id @default(uuid())
+  phoneE164              String    @unique
+  sendsInWindow          Int       @default(0)
+  windowStartedAt        DateTime?
+  blockedUntil           DateTime?
+  strikes                Int       @default(0)
+  strikesWindowStartedAt DateTime?
+  lockedAt               DateTime?
+  lockedReason           String?
+  unlockedBy             String?
+  updatedAt              DateTime  @updatedAt
+
+  @@index([lockedAt])
+  @@map("otp_whatsapp_state")
 }

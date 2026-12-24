@@ -74,6 +74,22 @@ describe('Public Legal Pages (/privacy & /delete-account)', () => {
     assert.match(html, /لا نبيع بيانات المستخدمين/);
     assert.match(html, /We do not sell, rent, or trade user data/i);
     assert.match(html, /\/delete-account/);
+
+    // Updated OTP, MSG91 processor, USDT manual payment snapshot & honest retention disclosures
+    assert.match(html, /E\.164/);
+    assert.match(html, /MSG91/);
+    assert.match(html, /control\.msg91\.com/);
+    assert.match(html, /HMAC-SHA256/);
+    assert.match(html, /5 دقائق/);
+    assert.match(html, /5 minutes/);
+    assert.match(html, /otp_events/);
+    assert.match(html, /otp_requests/);
+    assert.match(html, /otp_whatsapp_state/);
+    assert.match(html, /exchangeRateSnapshot/);
+    assert.match(html, /USDT/);
+    assert.match(html, /trusted_devices/);
+    assert.match(html, /لا توجد حالياً مهمة تنظيف مجدولة تلقائياً/);
+    assert.match(html, /no automated scheduled background job/i);
   });
 
   it('GET /privacy?lang=en initializes page in English LTR mode', async () => {
@@ -115,6 +131,9 @@ describe('Public Legal Pages (/privacy & /delete-account)', () => {
     assert.match(html, /administrative action/i);
     assert.match(html, /ولا يتم حذف تلقائي مجدول/);
     assert.match(html, /does not perform automatic unattended background purges/i);
+    assert.match(html, /otp_events/);
+    assert.match(html, /otp_whatsapp_state/);
+    assert.match(html, /USDT/);
   });
 
   it('GET /delete-account reflects custom ARCHIVE_RETENTION_DAYS env value', async () => {

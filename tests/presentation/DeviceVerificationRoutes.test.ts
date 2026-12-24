@@ -60,6 +60,7 @@ describe('New Device Login Verification via Email OTP Integration Tests', () => 
 
   after(async () => {
     try {
+      await prisma.otpEvent.deleteMany({ where: { userId: testUserId } });
       await prisma.loginOtp.deleteMany({ where: { userId: testUserId } });
       await prisma.trustedDevice.deleteMany({ where: { userId: testUserId } });
       await prisma.auditLog.deleteMany({ where: { tenantId } });
@@ -266,6 +267,12 @@ describe('New Device Login Verification via Email OTP Integration Tests', () => 
   });
 
   it('7. Login with a different deviceFingerprint for same user requires OTP again', async () => {
+    // Advance past the 60-second OTP resend cooldown by backdating earlier login OTPs
+    await prisma.loginOtp.updateMany({
+      where: { userId: testUserId },
+      data: { createdAt: new Date(Date.now() - 65 * 1000) },
+    });
+
     const response = await app.inject({
       method: 'POST',
       url: '/api/v1/auth/login',

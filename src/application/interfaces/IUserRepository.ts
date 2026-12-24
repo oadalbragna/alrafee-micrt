@@ -21,6 +21,8 @@ export interface User {
   passwordHash: string;
   fullName: string;
   phone?: string | null;
+  phoneE164?: string | null;
+  phoneVerifiedAt?: Date | null;
   role: string;
   status: string;
   createdAt: Date;

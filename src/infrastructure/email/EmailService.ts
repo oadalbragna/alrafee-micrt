@@ -95,7 +95,7 @@ export class EmailService implements IEmailService {
 
 كود التحقق الخاص بك (OTP) هو: ${otpCode}
 
-هذا الكود صالح للاستخدام لمرة واحدة فقط ولمدة 10 دقائق.
+هذا الكود صالح للاستخدام لمرة واحدة فقط ولمدة 5 دقائق.
 إذا لم تقم بطلب هذا الرمز، يُرجى تجاهل هذه الرسالة لحماية حسابك.
 
 فريق دعم منصة جلسة
@@ -208,7 +208,7 @@ https://jalsah.network`;
       
       <div class="otp-box">
         <div class="otp-code">${otpCode}</div>
-        <div class="validity-tag">صلاحية الكود: 10 دقائق فقط</div>
+        <div class="validity-tag">صلاحية الكود: 5 دقائق فقط</div>
       </div>
 
       <p class="text" style="font-size: 13px; color: #64748b; margin-top: 24px;">
@@ -260,7 +260,7 @@ https://jalsah.network`;
 
 كود التحقق الخاص بك لتأكيد هذا الجهاز (OTP) هو: ${otpCode}
 
-هذا الكود صالح للاستخدام لمرة واحدة فقط ولمدة 10 دقائق.
+هذا الكود صالح للاستخدام لمرة واحدة فقط ولمدة 5 دقائق.
 إذا لم تقم بمحاولة الدخول هذه، يُرجى تغيير كلمة المرور فوراً لحماية حسابك.
 
 فريق دعم منصة جلسة
@@ -385,7 +385,7 @@ https://jalsah.network`;
       </p>
       <div class="otp-box">
         <div class="otp-code">${otpCode}</div>
-        <div class="validity-tag">صلاحية الرمز: 10 دقائق فقط</div>
+        <div class="validity-tag">صلاحية الرمز: 5 دقائق فقط</div>
       </div>
       <p class="text" style="font-size: 13px; color: #64748b; margin-top: 24px;">
         إذا لم تكن أنت من يحاول الدخول، يُرجى تغيير كلمة المرور فوراً والتواصل مع إدارة النظام.

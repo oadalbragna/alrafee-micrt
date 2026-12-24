@@ -1,0 +1,62 @@
+{
+  "success": true,
+  "asset": "USDT",
+  "fiat": "SDG",
+  "bank": "BankofKhartoum",
+  "buySummary": {
+    "medianPrice": 2500,
+    "avgPrice": 2508.5,
+    "minPrice": 2480,
+    "maxPrice": 2550,
+    "count": 5
+  },
+  "sellSummary": {
+    "medianPrice": 2450,
+    "avgPrice": 2446.2,
+    "minPrice": 2420,
+    "maxPrice": 2475,
+    "count": 5
+  },
+  "offers": [
+    {
+      "side": "BUY",
+      "price": 2480,
+      "minAmount": 50,
+      "maxAmount": 1000,
+      "bank": "BankofKhartoum",
+      "merchant": "SudanExchange01"
+    },
+    {
+      "side": "BUY",
+      "price": 2500,
+      "minAmount": 25,
+      "maxAmount": 800,
+      "bank": "BankofKhartoum",
+      "merchant": "KhartoumDesk"
+    },
+    {
+      "side": "BUY",
+      "price": 2520,
+      "minAmount": 100,
+      "maxAmount": 1500,
+      "bank": "BankofKhartoum",
+      "merchant": "NileBridgeP2P"
+    },
+    {
+      "side": "SELL",
+      "price": 2450,
+      "minAmount": 30,
+      "maxAmount": 600,
+      "bank": "BankofKhartoum",
+      "merchant": "BankakDesk"
+    },
+    {
+      "side": "SELL",
+      "price": 2475,
+      "minAmount": 50,
+      "maxAmount": 1200,
+      "bank": "BankofKhartoum",
+      "merchant": "SudanLiquidity"
+    }
+  ]
+}

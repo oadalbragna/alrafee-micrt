@@ -19,10 +19,33 @@ import {
   LicenseCodeRevokedException,
 } from '../../../domain/exceptions/LicenseExceptions.js';
 import { prismaErrorHandler } from '../errors/prismaErrorHandler.js';
+import {
+  ExchangeRateResult,
+  IExchangeRateService,
+} from '../../../application/interfaces/IExchangeRateService.js';
+import {
+  defaultExchangeRateService,
+  roundSdgToNearest100,
+} from '../../../infrastructure/services/ExchangeRateService.js';
+import {
+  createSubscriptionRequestSafe,
+  findFirstSubscriptionRequestSafe,
+  findManySubscriptionPlansSafe,
+  findManySubscriptionRequestsSafe,
+  findUniqueSubscriptionPlanSafe,
+  hasUsdtRequestColumns,
+  updateSubscriptionRequestSafe,
+} from '../../../infrastructure/database/usdtSchemaFallback.js';
 
-export const subscriptionRoutes: FastifyPluginAsync = async (
-  fastify: FastifyInstance
+export interface SubscriptionRoutesOptions {
+  exchangeRateService?: IExchangeRateService | undefined;
+}
+
+export const subscriptionRoutes: FastifyPluginAsync<SubscriptionRoutesOptions> = async (
+  fastify: FastifyInstance,
+  opts?: SubscriptionRoutesOptions
 ): Promise<void> => {
+  const exchangeRateService = opts?.exchangeRateService ?? defaultExchangeRateService;
   // Requires authentication to know tenantId, but does NOT block expired subscriptions
   fastify.addHook('preHandler', authMiddleware);
 
@@ -73,23 +96,49 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
    */
   fastify.get('/plans', async (_request, reply) => {
     try {
-      const plans = await prisma.subscriptionPlan.findMany({
+      const plans = await findManySubscriptionPlansSafe(prisma, {
         where: { isActive: true },
         orderBy: { durationDays: 'asc' },
       });
 
+      const hasUsdtPlans = plans.some(
+        (p) => p.priceUsdt !== undefined && p.priceUsdt !== null && Number(p.priceUsdt) > 0
+      );
+      const rateInfo: ExchangeRateResult | null = hasUsdtPlans
+        ? await exchangeRateService.getCurrentRate()
+        : null;
+
       return reply.status(200).send({
         success: true,
-        data: plans.map((p) => ({
-          id: p.id,
-          name: p.name,
-          durationDays: p.durationDays,
-          price: Number(p.price),
-          currency: p.currency,
-          description: p.description,
-          maxRoutersLimit: p.maxRoutersLimit,
-          isActive: p.isActive,
-        })),
+        data: plans.map((p) => {
+          const base = {
+            id: p.id,
+            name: p.name,
+            durationDays: p.durationDays,
+            price: Number(p.price),
+            currency: p.currency,
+            description: p.description,
+            maxRoutersLimit: p.maxRoutersLimit,
+            isActive: p.isActive,
+          };
+
+          if (p.priceUsdt !== undefined && p.priceUsdt !== null && Number(p.priceUsdt) > 0) {
+            const priceUsdt = Number(p.priceUsdt);
+            const rate = rateInfo?.rate ?? null;
+            const sdgAmount =
+              rate !== null && rate > 0 ? roundSdgToNearest100(priceUsdt * rate) : null;
+            return {
+              ...base,
+              priceUsdt,
+              sdgAmount,
+              rate,
+              rateUpdatedAt: rateInfo?.updatedAt ? rateInfo.updatedAt.toISOString() : null,
+              stale: rateInfo?.stale ?? true,
+            };
+          }
+
+          return base;
+        }),
       });
     } catch (err: any) {
       fastify.log.error(err, 'Failed to fetch subscription plans');
@@ -120,6 +169,7 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
           accountName: m.accountName,
           accountNumber: m.accountNumber,
           beneficiaryName: m.beneficiaryName,
+          ...(m.currency === 'USDT' ? { walletNetwork: m.beneficiaryName ?? null } : {}),
           instructions: m.instructions,
           currency: m.currency,
           isActive: m.isActive,
@@ -153,11 +203,9 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
 
     const { user } = request;
     if (user.role !== 'SUPER_ADMIN') {
-      const subReq = await prisma.subscriptionRequest.findFirst({
-        where: {
-          tenantId: user.tenantId,
-          receiptUrl: { contains: safeName },
-        },
+      const subReq = await findFirstSubscriptionRequestSafe(prisma, {
+        tenantId: user.tenantId,
+        receiptUrl: { contains: safeName },
       });
       if (!subReq) {
         return reply.status(403).send({
@@ -210,9 +258,7 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
       const { tenantId, userId } = request.user!;
       const d = parseResult.data;
 
-      const plan = await prisma.subscriptionPlan.findUnique({
-        where: { id: d.planId },
-      });
+      const plan = await findUniqueSubscriptionPlanSafe(prisma, d.planId);
 
       if (!plan || !plan.isActive) {
         return reply.status(404).send({
@@ -222,7 +268,22 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
         });
       }
 
-      // Check payment method validity if specified
+      const planPriceUsdt =
+        plan.priceUsdt !== undefined && plan.priceUsdt !== null && Number(plan.priceUsdt) > 0
+          ? Number(plan.priceUsdt)
+          : null;
+      const effectivePaidCurrency: 'USDT' | 'SDG' =
+        d.paidCurrency ?? (plan.currency?.toUpperCase() === 'USDT' ? 'USDT' : 'SDG');
+
+      if (effectivePaidCurrency === 'USDT' && planPriceUsdt === null) {
+        return reply.status(400).send({
+          success: false,
+          errorCode: 'USDT_PRICING_NOT_CONFIGURED',
+          errorMessage: 'هذه الباقة غير مسعرة بعملة USDT حالياً',
+        });
+      }
+
+      // Check payment method validity and currency match if specified
       if (d.paymentMethodId) {
         const pm = await prisma.manualPaymentMethod.findUnique({
           where: { id: d.paymentMethodId },
@@ -234,15 +295,60 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
             errorMessage: 'وسيلة الدفع المختارة غير متوفرة أو معطلة',
           });
         }
+        if ((pm.currency || 'SDG').toUpperCase() !== effectivePaidCurrency) {
+          return reply.status(400).send({
+            success: false,
+            errorCode: 'PAYMENT_CURRENCY_MISMATCH',
+            errorMessage: `عملة وسيلة الدفع المختارة (${pm.currency}) لا تطابق عملة الدفع المطلوبة (${effectivePaidCurrency})`,
+          });
+        }
+      }
+
+      // Server-side authoritative price & exchange-rate snapshot calculation (never trust client amounts)
+      let priceSnapshot: number;
+      let currencySnapshot: string;
+      let basePriceUsdt: number | null = null;
+      let exchangeRateSnapshot: number | null = null;
+      let paidCurrency: string = effectivePaidCurrency;
+
+      if (planPriceUsdt === null) {
+        // Legacy SDG-only plan
+        priceSnapshot = Number(plan.price);
+        currencySnapshot = plan.currency || 'SDG';
+        paidCurrency = currencySnapshot;
+      } else if (effectivePaidCurrency === 'USDT') {
+        let rateInfo: ExchangeRateResult | null = null;
+        try {
+          rateInfo = await exchangeRateService.getCurrentRate();
+        } catch {
+          rateInfo = null;
+        }
+        priceSnapshot = planPriceUsdt;
+        currencySnapshot = 'USDT';
+        basePriceUsdt = planPriceUsdt;
+        exchangeRateSnapshot = rateInfo?.rate ?? null;
+        paidCurrency = 'USDT';
+      } else {
+        const rateInfo = await exchangeRateService.getCurrentRate();
+        if (rateInfo.rate === null || rateInfo.rate <= 0) {
+          return reply.status(503).send({
+            success: false,
+            errorCode: 'EXCHANGE_RATE_UNAVAILABLE',
+            errorMessage: 'سعر الصرف غير متاح حالياً لحساب قيمة الباقة بالجنيه السوداني',
+          });
+        }
+        priceSnapshot = roundSdgToNearest100(planPriceUsdt * rateInfo.rate);
+        currencySnapshot = 'SDG';
+        basePriceUsdt = planPriceUsdt;
+        exchangeRateSnapshot = rateInfo.rate;
+        paidCurrency = 'SDG';
       }
 
       // Anti-fraud: prevent duplicate reference number across approved requests
       if (d.referenceNumber && d.referenceNumber.trim().length > 0) {
-        const existingApproved = await prisma.subscriptionRequest.findFirst({
-          where: {
-            referenceNumber: d.referenceNumber.trim(),
-            status: 'APPROVED',
-          },
+        const existingApproved = await findFirstSubscriptionRequestSafe(prisma, {
+          referenceNumber: d.referenceNumber.trim(),
+          status: 'APPROVED',
         });
         if (existingApproved) {
           return reply.status(400).send({
@@ -268,21 +374,23 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
         }
       }
 
+      const useUsdtRequestCols = await hasUsdtRequestColumns(prisma);
+      const snapshotExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+
       // Prevent duplicate pending requests atomically inside transaction
       const result = await prisma.$transaction(async (tx) => {
-        const pendingReq = await tx.subscriptionRequest.findFirst({
-          where: {
-            tenantId,
-            status: 'PENDING',
-          },
+        const pendingReq = await findFirstSubscriptionRequestSafe(tx, {
+          tenantId,
+          status: 'PENDING',
         });
 
         if (pendingReq) {
           return { error: 'PENDING_REQUEST_EXISTS' as const };
         }
 
-        const created = await tx.subscriptionRequest.create({
-          data: {
+        const created = await createSubscriptionRequestSafe(
+          tx,
+          {
             tenantId,
             userId,
             planId: plan.id,
@@ -292,16 +400,17 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
             receiptUrl: savedReceiptUrl,
             status: 'PENDING',
             notes: d.notes || null,
-            // Snapshot pricing strictly from database plan (never trust client)
-            priceSnapshot: plan.price,
-            currencySnapshot: plan.currency,
+            // Snapshot pricing strictly computed on server (never trust client)
+            priceSnapshot,
+            currencySnapshot,
+            basePriceUsdt,
+            exchangeRateSnapshot,
+            paidCurrency,
+            snapshotExpiresAt,
             durationDaysSnapshot: plan.durationDays,
           },
-          include: {
-            plan: true,
-            paymentMethod: true,
-          },
-        });
+          useUsdtRequestCols
+        );
 
         return { request: created };
       });
@@ -324,13 +433,25 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
           planName: newRequest.plan.name,
           price: Number(newRequest.priceSnapshot),
           currency: newRequest.currencySnapshot,
+          paidCurrency: newRequest.paidCurrency ?? paidCurrency,
+          basePriceUsdt:
+            newRequest.basePriceUsdt != null ? Number(newRequest.basePriceUsdt) : basePriceUsdt,
+          exchangeRateSnapshot:
+            newRequest.exchangeRateSnapshot != null
+              ? Number(newRequest.exchangeRateSnapshot)
+              : exchangeRateSnapshot,
+          snapshotExpiresAt: newRequest.snapshotExpiresAt
+            ? new Date(newRequest.snapshotExpiresAt).toISOString()
+            : useUsdtRequestCols
+              ? snapshotExpiresAt.toISOString()
+              : null,
           durationDays: newRequest.durationDaysSnapshot,
           senderName: newRequest.senderName,
           referenceNumber: newRequest.referenceNumber,
           receiptUrl: newRequest.receiptUrl,
           paymentMethod: newRequest.paymentMethod?.providerName ?? null,
           notes: newRequest.notes,
-          createdAt: newRequest.createdAt.toISOString(),
+          createdAt: new Date(newRequest.createdAt).toISOString(),
         },
         message: 'تم إرسال طلب التفعيل بنجاح وسيتم مراجعته وتأكيده من قبل الإدارة',
       });
@@ -351,9 +472,8 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
   fastify.get('/my-requests', async (request, reply) => {
     try {
       const { tenantId } = request.user!;
-      const requests = await prisma.subscriptionRequest.findMany({
+      const requests = await findManySubscriptionRequestsSafe(prisma, {
         where: { tenantId },
-        include: { plan: true, paymentMethod: true },
         orderBy: { createdAt: 'desc' },
       });
 
@@ -365,6 +485,13 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
           planName: r.plan.name,
           price: Number(r.priceSnapshot),
           currency: r.currencySnapshot,
+          paidCurrency: r.paidCurrency ?? null,
+          basePriceUsdt: r.basePriceUsdt != null ? Number(r.basePriceUsdt) : null,
+          exchangeRateSnapshot:
+            r.exchangeRateSnapshot != null ? Number(r.exchangeRateSnapshot) : null,
+          snapshotExpiresAt: r.snapshotExpiresAt
+            ? new Date(r.snapshotExpiresAt).toISOString()
+            : null,
           durationDays: r.durationDaysSnapshot,
           senderName: r.senderName,
           referenceNumber: r.referenceNumber,
@@ -372,8 +499,8 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
           paymentMethod: r.paymentMethod?.providerName ?? null,
           notes: r.notes,
           reviewNotes: r.reviewNotes,
-          reviewedAt: r.reviewedAt?.toISOString() ?? null,
-          createdAt: r.createdAt.toISOString(),
+          reviewedAt: r.reviewedAt ? new Date(r.reviewedAt).toISOString() : null,
+          createdAt: new Date(r.createdAt).toISOString(),
         })),
       });
     } catch (err: any) {
@@ -395,10 +522,11 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
       const { tenantId } = request.user!;
       const { id } = request.params;
 
-      const subRequest = await prisma.subscriptionRequest.findFirst({
-        where: { id, tenantId },
-        include: { plan: true },
-      });
+      const subRequest = await findFirstSubscriptionRequestSafe(
+        prisma,
+        { id, tenantId },
+        { includePlan: true }
+      );
 
       if (!subRequest) {
         return reply.status(404).send({
@@ -416,15 +544,16 @@ export const subscriptionRoutes: FastifyPluginAsync = async (
         });
       }
 
-      const updated = await prisma.subscriptionRequest.update({
-        where: { id: subRequest.id },
-        data: {
+      const updated = await updateSubscriptionRequestSafe(
+        prisma,
+        subRequest.id,
+        {
           status: 'CANCELLED',
           reviewedAt: new Date(),
           reviewNotes: 'تم إلغاء الطلب بواسطة المستخدم',
         },
-        include: { plan: true },
-      });
+        { includePlan: true }
+      );
 
       return reply.status(200).send({
         success: true,

@@ -1,17 +1,23 @@
 // ============================================================================
 // Platform: Commercial MikroTik Network & HotSpot Card Management System (Jalsah)
 // File: src/application/use-cases/auth/RequestPasswordResetUseCase.ts
-// Use Case: Request Password Reset OTP via Email (Rule 14 - Anti Enumeration, Rule 19 - Rate Limit)
+// Use Case: Request Password Reset OTP (Rule 14 - Anti Enumeration, Rule 19 - Rate Limit)
 // ============================================================================
 
-import crypto from 'node:crypto';
-import bcrypt from 'bcryptjs';
 import { PrismaClient } from '@prisma/client/wasm.js';
 import { prisma as defaultPrisma } from '../../../infrastructure/database/prisma.js';
 import { IEmailService, defaultEmailService } from '../../../infrastructure/email/EmailService.js';
+import { OtpService } from '../../services/OtpService.js';
+import { EmailOtpProvider } from '../../../infrastructure/otp/EmailOtpProvider.js';
+import {
+  OtpLockedException,
+  OtpRateLimitedException,
+} from '../../../domain/exceptions/OtpExceptions.js';
+import { findUserFirstSafe } from '../../../infrastructure/database/otpSchemaFallback.js';
 
 export interface RequestPasswordResetInput {
   email: string;
+  ip?: string | undefined;
 }
 
 export interface RequestPasswordResetOutput {
@@ -23,16 +29,29 @@ export const GENERIC_PASSWORD_RESET_MESSAGE =
   'إذا كان هذا البريد مسجلاً في النظام، فستصلك رسالة تحتوي على كود التحقق';
 
 export class RequestPasswordResetUseCase {
+  private readonly otpService: OtpService;
+
   constructor(
     private readonly prisma: PrismaClient = defaultPrisma,
-    private readonly emailService: IEmailService = defaultEmailService
-  ) {}
+    private readonly emailService: IEmailService = defaultEmailService,
+    otpService?: OtpService
+  ) {
+    this.otpService =
+      otpService ??
+      new OtpService(this.prisma, {
+        emailProvider: new EmailOtpProvider(this.emailService),
+      });
+  }
 
   async execute(input: RequestPasswordResetInput): Promise<RequestPasswordResetOutput> {
     const normalizedEmail = input.email.trim().toLowerCase();
+    const clientIp = input.ip || 'unknown';
 
-    // 1. Search for user by email (case-insensitive)
-    const user = await this.prisma.user.findFirst({
+    // 1. Enforce per-IP hourly send limit BEFORE user lookup (anti-enumeration)
+    await this.otpService.enforceIpSendLimit(clientIp, 'PASSWORD_RESET');
+
+    // 2. Search for user by email (case-insensitive, schema-fallback safe)
+    const user = await findUserFirstSafe(this.prisma, {
       where: {
         email: {
           equals: normalizedEmail,
@@ -41,7 +60,7 @@ export class RequestPasswordResetUseCase {
       },
     });
 
-    // 2. Anti-enumeration: If user does not exist, return generic message immediately
+    // 3. Anti-enumeration: If user does not exist, return generic message immediately
     if (!user || !user.email) {
       return {
         success: true,
@@ -49,50 +68,26 @@ export class RequestPasswordResetUseCase {
       };
     }
 
-    // 3. Rate limiting: Maximum 3 requests per email/user within 15 minutes
-    const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000);
-    const recentRequestsCount = await this.prisma.passwordResetOtp.count({
-      where: {
-        userId: user.id,
-        createdAt: {
-          gte: fifteenMinutesAgo,
-        },
-      },
-    });
-
-    if (recentRequestsCount >= 3) {
-      // Silently reject by returning the exact same generic message
-      return {
-        success: true,
-        message: GENERIC_PASSWORD_RESET_MESSAGE,
-      };
-    }
-
-    // 4. Generate random secure 6-digit OTP
-    const otpCode = crypto.randomInt(100000, 1000000).toString();
-
-    // 5. Hash OTP before saving (never store plain OTP in database)
-    const otpHash = await bcrypt.hash(otpCode, 10);
-
-    // 6. Set expiration time: Now + 10 minutes
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-    // 7. Store OTP record in database
-    await this.prisma.passwordResetOtp.create({
-      data: {
-        userId: user.id,
-        otpHash,
-        expiresAt,
-        used: false,
-      },
-    });
-
-    // 8. Dispatch email via EmailService
+    // 4. Issue & send OTP via hardened OtpService (60s cooldown, 5/hr target, 10/hr IP, 5m expiry, HMAC+salt).
+    // Fail-closed on delivery failure (OtpSendFailedException propagates).
+    // Silently return generic message on per-user cooldown/hourly/lock to avoid leaking account existence.
     try {
-      await this.emailService.sendOtpEmail(user.email, otpCode);
-    } catch (emailErr) {
-      console.error('[RequestPasswordResetUseCase] Error sending OTP email:', emailErr);
-      // We still return generic success to avoid leaking internal email delivery status
+      await this.otpService.issueAndSendOtp({
+        userId: user.id,
+        purpose: 'PASSWORD_RESET',
+        email: user.email,
+        phoneE164: user.phoneE164 ?? null,
+        phoneVerifiedAt: user.phoneVerifiedAt ?? null,
+        ip: clientIp,
+      });
+    } catch (err) {
+      if (err instanceof OtpRateLimitedException || err instanceof OtpLockedException) {
+        return {
+          success: true,
+          message: GENERIC_PASSWORD_RESET_MESSAGE,
+        };
+      }
+      throw err;
     }
 
     return {

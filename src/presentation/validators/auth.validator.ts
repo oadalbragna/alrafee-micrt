@@ -48,4 +48,41 @@ export const deleteAccountSchema = z.object({
 
 export type DeleteAccountInputDto = z.infer<typeof deleteAccountSchema>;
 
+export const sendPhoneOtpSchema = z.object({
+  phone: z.string().trim().optional(),
+  locale: z.string().trim().optional(),
+});
 
+export type SendPhoneOtpInputDto = z.infer<typeof sendPhoneOtpSchema>;
+
+export const verifyPhoneOtpSchema = z.object({
+  otpCode: z.string().trim().length(6, 'كود التحقق يجب أن يتكون من 6 أرقام'),
+  phone: z.string().trim().optional(),
+});
+
+export type VerifyPhoneOtpInputDto = z.infer<typeof verifyPhoneOtpSchema>;
+
+export const orchestratedOtpRequestSchema = z.object({
+  purpose: z.enum(['LOGIN_DEVICE', 'PHONE_VERIFY', 'PASSWORD_RESET']),
+  channel: z.enum(['EMAIL', 'WHATSAPP']),
+  tempToken: z.string().trim().min(1).optional(),
+  email: z.string().trim().email('البريد الإلكتروني غير صالح').optional(),
+  phone: z.string().trim().optional(),
+  locale: z.string().trim().optional(),
+  retryRequestId: z.string().trim().min(1).optional(),
+  retryChannel: z.number().int().optional(),
+});
+
+export type OrchestratedOtpRequestDto = z.infer<typeof orchestratedOtpRequestSchema>;
+
+export const orchestratedOtpVerifySchema = z.object({
+  requestId: z.string().trim().min(1, 'معرّف طلب التحقق مطلوب'),
+  code: z.string().trim().min(4, 'كود التحقق مطلوب').max(10, 'كود التحقق غير صالح'),
+  purpose: z.enum(['LOGIN_DEVICE', 'PHONE_VERIFY', 'PASSWORD_RESET']).optional(),
+  tempToken: z.string().trim().min(1).optional(),
+  deviceFingerprint: z.string().trim().min(1).optional(),
+  deviceLabel: z.string().trim().optional(),
+  newPassword: z.string().min(8, 'كلمة المرور الجديدة يجب ألا تقل عن 8 أحرف').optional(),
+});
+
+export type OrchestratedOtpVerifyDto = z.infer<typeof orchestratedOtpVerifySchema>;
